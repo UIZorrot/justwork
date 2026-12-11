@@ -290,8 +290,7 @@ body {
   min-width: 0;
   display: flex;
   align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
+  gap: 7px;
 }
 .gate-recent-item-label {
   flex: 0 1 auto;
@@ -306,16 +305,20 @@ body {
   white-space: nowrap;
 }
 .gate-recent-item-id {
-  flex: 1 1 0;
+  display: inline-flex;
+  flex: 0 1 auto;
   min-width: 0;
   margin: 0;
   font-size: 12px;
   font-weight: 400;
   color: #9a9a96;
-  text-align: right;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   line-height: 1.35;
   white-space: nowrap;
+}
+/* 窄侧栏只省略 ID 内容，保留两侧括号。 */
+.gate-recent-id-value {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -362,6 +365,34 @@ body {
   color: #666;
   line-height: 1.55;
 }
+
+/* 登录主流程沿用原来的单列，展开备用入口时允许从顶部滚动。 */
+.workspace-gate:has(.gate-sign-in-options[open]) {
+  justify-content: safe center;
+}
+.gate-sign-in-options {
+  margin-top: 14px;
+}
+.gate-sign-in-options > summary {
+  width: fit-content;
+  color: #525252;
+  font-size: 13px;
+  cursor: pointer;
+}
+.gate-sign-in-options-body {
+  display: grid;
+  gap: 14px;
+  margin-top: 10px;
+  padding: 12px 0 0;
+  border-top: 1px solid #e5e5e5;
+}
+.gate-sign-in-options-body .workspace-info-desc {
+  margin: 0 0 8px;
+}
+.gate-sign-in-options-body label[hidden] {
+  display: none;
+}
+
 .gate-input {
   width: 100%;
   height: 38px;
@@ -1006,6 +1037,40 @@ body {
   font-size: 12px;
   color: #555;
   min-height: 1.2em;
+}
+
+/* 抽屉与弹窗共享按钮间距，较窄的窗口允许按钮自然换行。 */
+.workspace-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.workspace-field-label {
+  display: block;
+}
+.workspace-member-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.workspace-member-row {
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 0;
+}
+.workspace-member-row + .workspace-member-row {
+  border-top: 1px solid #e5e5e5;
+}
+.workspace-member-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.workspace-member-row .workspace-info-inline-btn {
+  margin-top: 0;
 }
 
 .workspace-message-drawer-root {
@@ -1754,18 +1819,23 @@ body {
 .workspace-nickname-prompt-root.is-open .workspace-nickname-prompt-backdrop {
   opacity: 1;
 }
+/* 新对话框和原昵称提示使用相同的面板尺寸、间距、标题和正文。 */
+.workspace-nickname-prompt,
+.workspace-dialog {
+  width: min(420px, calc(100vw - 32px));
+  border: 1px solid #ececea;
+  border-radius: 18px;
+  background: #fff;
+  color: inherit;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.16);
+  padding: 18px;
+}
 .workspace-nickname-prompt {
   position: absolute;
   top: 50%;
   left: 50%;
-  width: min(420px, calc(100vw - 32px));
   transform: translate(-50%, -50%) scale(0.98);
   transition: transform 0.22s ease;
-  border: 1px solid #ececea;
-  border-radius: 18px;
-  background: #fff;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.16);
-  padding: 18px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1773,15 +1843,94 @@ body {
 .workspace-nickname-prompt-root.is-open .workspace-nickname-prompt {
   transform: translate(-50%, -50%) scale(1);
 }
-.workspace-nickname-prompt h2 {
+.workspace-nickname-prompt h2,
+.workspace-dialog h2 {
   margin: 0;
   font-size: 18px;
 }
-.workspace-nickname-prompt p {
+.workspace-nickname-prompt p,
+.workspace-dialog p {
   margin: 0;
   font-size: 13px;
   color: #666;
   line-height: 1.5;
+}
+.workspace-dialog {
+  box-sizing: border-box;
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  max-width: none;
+  height: fit-content;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+}
+.workspace-dialog::backdrop {
+  background: rgba(30, 28, 26, 0.45);
+}
+.workspace-dialog form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+/* 成员昵称沿用设置抽屉的按钮风格，较长的名称可换行。 */
+.workspace-member-choices {
+  display: grid;
+  gap: 8px;
+}
+.workspace-member-choices button {
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.workspace-dialog-field {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  color: #404040;
+}
+.workspace-dialog-field[hidden] {
+  display: none;
+}
+.workspace-dialog-code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+  font-size: 12px;
+}
+.workspace-dialog .workspace-dialog-status,
+.encrypted-share-viewer .workspace-dialog-status {
+  color: #8d3027;
+}
+.workspace-dialog-status:empty {
+  display: none;
+}
+.workspace-dialog-actions {
+  justify-content: flex-end;
+  padding-top: 4px;
+}
+.workspace-dialog-actions .ghost-btn,
+.workspace-dialog-actions .gate-primary-btn {
+  min-height: 36px;
+}
+.workspace-dialog-actions .gate-primary-btn {
+  width: auto;
+  margin: 0;
+}
+.workspace-dialog-link {
+  margin-right: auto;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: #525252;
+  font: inherit;
+  font-size: 13px;
+  text-align: start;
+  cursor: pointer;
+}
+.workspace-dialog-link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+.workspace-dialog-link:disabled {
+  cursor: default;
+  opacity: 0.55;
 }
 
 .content-stage {
@@ -2846,3 +2995,40 @@ body {
 .draft-recovery-notice { display: flex; gap: 12px; align-items: center; padding: 10px 16px; background: #fff4d6; color: #573e00; font-size: 13px; }
 .draft-recovery-notice[hidden] { display: none; }
 .draft-recovery-notice button { flex-shrink: 0; cursor: pointer; }
+/* 解锁前用原工作台宽度，阅读态保留正文空行并允许窄屏换行。 */
+.encrypted-share-viewer.workspace-gate {
+  height: 100%;
+  justify-content: safe center;
+}
+.encrypted-share-viewer .workspace-dialog-status {
+  margin: 10px 0 0;
+  font-size: 13px;
+}
+.encrypted-share-viewer:not(.workspace-gate) {
+  max-width: 48rem;
+  margin: 4rem auto;
+  padding: 0 1.5rem;
+}
+.encrypted-share-viewer pre,
+.encrypted-share-viewer h1 {
+  overflow-wrap: anywhere;
+}
+.encrypted-share-viewer pre {
+  font: inherit;
+  line-height: 1.7;
+  white-space: pre-wrap;
+}
+.encrypted-share-viewer img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.encrypted-share-viewer form {
+  display: grid;
+  gap: .75rem;
+  max-width: 24rem;
+}
+
+.encrypted-share-viewer pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.encrypted-share-viewer img { display: block; max-width: 100%; margin-block: 1rem; }

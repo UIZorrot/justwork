@@ -14,6 +14,7 @@ import type {
   EditorMentionQueryState,
 } from "../types";
 import { createCompositionGate } from "./composition-gate";
+import { restoreWysiwygBlankParagraphs, serializeWysiwygMarkdown } from "./blank-paragraphs";
 import { getWysiwygToolbar } from "./wysiwyg-toolbar";
 
 type VditorWithInsert = Vditor & {
@@ -100,20 +101,25 @@ export function createWysiwygEditor(options: CreateEditorOptions): DocEditor {
   let collaboratorBinding: ReturnType<typeof createVditorMarkdownBinding> | undefined;
   let collaboratorState: CollaborativeMarkdownBinding | undefined;
   let collaborativeSnapshotTimer: number | undefined;
+  const persistCollaborativeSnapshot = (binding: CollaborativeMarkdownBinding): void => {
+    const snapshot = binding.collaborator.encodeUpdate();
+    if (binding.persistSnapshot) binding.persistSnapshot(snapshot);
+    else saveCollaborativeSnapshot(binding.storageKey, snapshot);
+  };
   const flushCollaborativeSnapshot = (): void => {
     if (collaborativeSnapshotTimer !== undefined) {
       window.clearTimeout(collaborativeSnapshotTimer);
       collaborativeSnapshotTimer = undefined;
     }
     if (!collaboratorState) return;
-    saveCollaborativeSnapshot(collaboratorState.storageKey, collaboratorState.collaborator.encodeUpdate());
+    persistCollaborativeSnapshot(collaboratorState);
   };
   const scheduleCollaborativeSnapshot = (): void => {
     if (collaborativeSnapshotTimer !== undefined) window.clearTimeout(collaborativeSnapshotTimer);
     collaborativeSnapshotTimer = window.setTimeout(() => {
       collaborativeSnapshotTimer = undefined;
       if (!collaboratorState) return;
-      saveCollaborativeSnapshot(collaboratorState.storageKey, collaboratorState.collaborator.encodeUpdate());
+      persistCollaborativeSnapshot(collaboratorState);
     }, 250);
   };
   let compositionBaseMarkdown: string | null = null;
@@ -172,7 +178,11 @@ export function createWysiwygEditor(options: CreateEditorOptions): DocEditor {
       return pendingMarkdown?.markdown ?? lastKnownMarkdown;
     }
     try {
-      const next = imageSync?.fromEditorMarkdown(vditor.getValue()) ?? vditor.getValue();
+      const model = vditor.vditor;
+      const raw = model?.currentMode === "wysiwyg" && model.wysiwyg
+        ? serializeWysiwygMarkdown(model.wysiwyg.element, model.lute)
+        : vditor.getValue();
+      const next = imageSync?.fromEditorMarkdown(raw) ?? raw;
       lastKnownMarkdown = next;
       return next;
     } catch {
@@ -188,7 +198,13 @@ export function createWysiwygEditor(options: CreateEditorOptions): DocEditor {
     // browser-input version so those programmatic callbacks cannot be mistaken
     // for a user edit and written back into Yjs.
     programmaticRenderInputVersion = trustedNativeInputVersion;
-    vditor?.setValue(imageSync?.toEditorMarkdown(markdown) ?? markdown, clearHistory);
+    const value = imageSync?.toEditorMarkdown(markdown) ?? markdown;
+    vditor?.setValue(value, clearHistory);
+    // setValue 重建编辑表面后补回额外空段，正文和协作记录仍保存普通 Markdown。
+    const model = vditor?.vditor;
+    if (model?.currentMode === "wysiwyg" && model.wysiwyg) {
+      restoreWysiwygBlankParagraphs(model.wysiwyg.element, model.lute, value);
+    }
   };
   const setMarkdown = (markdown: string, clearHistory?: boolean): void => {
     const nextClearHistory = clearHistory ?? false;
@@ -339,7 +355,7 @@ export function createWysiwygEditor(options: CreateEditorOptions): DocEditor {
     if (editorReady) {
       collaboratorBinding.applyRemoteMarkdown(binding.collaborator.getMarkdown());
     }
-    saveCollaborativeSnapshot(binding.storageKey, binding.collaborator.encodeUpdate());
+    persistCollaborativeSnapshot(binding);
   };
 
   const startingMarkdown = options.collaboratorBinding?.collaborator.getMarkdown() ?? initialMarkdown;
@@ -392,27 +408,11 @@ export function createWysiwygEditor(options: CreateEditorOptions): DocEditor {
     minHeight: 240,
     height: "100%",
     value: imageSync?.toEditorMarkdown(startingMarkdown) ?? startingMarkdown,
-    input: (value) => {
-      const markdown = imageSync?.fromEditorMarkdown(value) ?? value;
-      lastKnownMarkdown = markdown;
-      if (!editorReady) {
-        // Vditor may normalize its initial value and fire `input` before `after`.
-        // This is editor bootstrap, not a user edit, so only advance the dedupe
-        // baselines and never enqueue a workspace revision.
-        lastInputMarkdown = markdown;
-        lastEmittedMarkdown = markdown;
-        return;
-      }
-      if (programmaticRenderInputVersion === trustedNativeInputVersion) {
-        // No trusted browser input occurred after the latest setValue. This is
-        // Vditor reporting its programmatic render (possibly normalized), not a
-        // user edit, so it must never create a CRDT operation or history entry.
-        lastInputMarkdown = markdown;
-        lastEmittedMarkdown = markdown;
-        return;
-      }
+    input: () => {
+      // 初始化和程序渲染的回调只是 Lute 规范化结果，不能更改保存的空行或基线。
+      if (!editorReady || programmaticRenderInputVersion === trustedNativeInputVersion) return;
       programmaticRenderInputVersion = undefined;
-      const gatedMarkdown = compositionGate.onInput(markdown);
+      const gatedMarkdown = compositionGate.onInput(getMarkdown());
       if (gatedMarkdown === null) {
         queueMicrotask(notifyMentionQueryChange);
         return;
@@ -428,6 +428,8 @@ export function createWysiwygEditor(options: CreateEditorOptions): DocEditor {
         const { markdown, clearHistory } = pendingMarkdown;
         pendingMarkdown = undefined;
         applyMarkdown(markdown, clearHistory);
+      } else {
+        applyMarkdown(startingMarkdown, false);
       }
       notifyMentionQueryChange();
     },
@@ -436,7 +438,7 @@ export function createWysiwygEditor(options: CreateEditorOptions): DocEditor {
           handler: async (files: FileList | File[]) => {
             const results = await imageSync.uploadFiles(Array.from(files));
             insertUploadResults(vditor, results);
-            const currentMarkdown = imageSync.fromEditorMarkdown(vditor?.getValue() ?? "");
+            const currentMarkdown = getMarkdown();
             if (markdownInputListeners.size > 0) {
               notifyMarkdownInput(currentMarkdown);
             } else {

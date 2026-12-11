@@ -46,4 +46,6 @@ export type CreateEditorOptions = {
 export type CollaborativeMarkdownBinding = {
   collaborator: import("../collaboration/yjs-markdown").MarkdownCollaborator;
   storageKey: string;
+  /** V2 由会话把快照加密后落盘，共用编辑器不会写明文缓存。 */
+  persistSnapshot?: (snapshot: Uint8Array) => void;
 };

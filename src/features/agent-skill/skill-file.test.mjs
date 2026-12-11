@@ -11,13 +11,11 @@ test("Agent Skill file documents required JustWork flows", async () => {
   const body = await readFile(skillPath, "utf8");
 
   for (const required of [
-    "Backend API",
     "GET /openapi.json",
-    "fixed JustWork Backend",
-    "workspace.unlock",
-    "identity.sign",
-    "dry-run",
-    "conflict",
+    "justwork remote device",
+    "justwork remote --backend",
+    "local prompt",
+    "concurrent edits",
   ]) {
     assert.equal(
       body.includes(required),

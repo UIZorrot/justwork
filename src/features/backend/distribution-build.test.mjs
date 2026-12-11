@@ -15,7 +15,7 @@ test("web and extension distributions have independent build outputs", async () 
   assert.match(pkg.scripts["build:local:extension"], /vite\.js build/);
   assert.doesNotMatch(pkg.scripts["build:local:extension"], /--mode release/);
   assert.match(pkg.scripts.build, /build:extension.*build:web/);
-  assert.match(releaseEnv, /VITE_JUSTWORK_BACKEND_URL=https:\/\/api\.tool\.justwork\.txzy\.net/);
+  assert.match(releaseEnv, /VITE_JUSTWORK_BACKEND_URL=https:\/\/justworkapi\.txzy\.net/);
   assert.match(webConfig, /dist-web/);
   assert.match(webConfig, /envDir: rootDir/);
   assert.doesNotMatch(webConfig, /crx\(/);

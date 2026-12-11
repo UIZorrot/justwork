@@ -19,6 +19,11 @@ from typing import Any, Callable, Optional, TypeVar
 from contextlib import contextmanager
 
 from .database_routing import decrypt_database_url
+from .encrypted_models import LEGACY_FROZEN_PREFIX, is_encrypted_workspace
+from .encrypted_store import (
+    LEGACY_TRANSFER_LOCK_NAMESPACE, EncryptedStoreError, init_encrypted_schema, insert_encrypted_state,
+    legacy_file_transfer_lock,
+)
 from .models import PaidCheckoutRecord, WorkspaceRecord, WorkspaceRouteRecord
 
 
@@ -98,12 +103,19 @@ class DatabaseGateway:
                 )
 
     def _create_pool(self):
+        from psycopg.conninfo import conninfo_to_dict
         from psycopg_pool import ConnectionPool
 
         connect_timeout = max(1, int(os.getenv("JUSTWORK_DB_CONNECT_TIMEOUT_SECONDS", "5")))
         pool_timeout = max(1, int(os.getenv("JUSTWORK_DB_POOL_TIMEOUT_SECONDS", "5")))
         min_size = max(1, int(os.getenv("JUSTWORK_DB_POOL_MIN_SIZE", "1")))
         max_size = max(min_size, int(os.getenv("JUSTWORK_DB_POOL_MAX_SIZE", "5")))
+        # 连接超时不限制已经开始的语句或锁等待。保留 DSN 中的搜索路径等选项，
+        # 只为此连接池追加生产已使用的语句和锁超时，配置以秒为单位、下限为一秒。
+        statement_ms = max(1000, int(float(os.getenv("JUSTWORK_DB_STATEMENT_TIMEOUT_SECONDS", "30")) * 1000))
+        lock_ms = max(1000, int(float(os.getenv("JUSTWORK_DB_LOCK_TIMEOUT_SECONDS", "5")) * 1000))
+        dsn_options = conninfo_to_dict(self._database_url).get("options", "")
+        options = f"{dsn_options} -c statement_timeout={statement_ms} -c lock_timeout={lock_ms}".strip()
         pool = ConnectionPool(
             conninfo=self._database_url,
             min_size=min_size,
@@ -112,6 +124,7 @@ class DatabaseGateway:
             kwargs={
                 "connect_timeout": connect_timeout,
                 "prepare_threshold": None,
+                "options": options,
             },
             open=True,
         )
@@ -128,6 +141,9 @@ class DatabaseGateway:
         try:
             with self._pool.connection() as conn:
                 yield conn
+        except EncryptedStoreError:
+            # 密文记录冲突和权限拒绝属于业务结果，连接池已回滚该事务。
+            raise
         except Exception as exc:  # noqa: BLE001
             try:
                 self._pool.check()
@@ -158,6 +174,9 @@ class DatabaseGateway:
                 cur.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS billing_status TEXT NOT NULL DEFAULT 'free'")
                 cur.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT")
                 cur.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS stripe_subscription_id TEXT")
+                # 成员凭据独立于正文，兼容旧项目且不能被普通保存覆盖。
+                cur.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS member_auth JSONB NOT NULL DEFAULT '{}'::jsonb")
+                init_encrypted_schema(cur)
                 cur.execute(
                     """
                     CREATE TABLE IF NOT EXISTS collaborative_rooms (
@@ -324,6 +343,26 @@ class DatabaseGateway:
             return None
         return self.get_workspace_route(workspace_id)
 
+    def legacy_external_write(self, workspace_id: str, action: Callable[[], T]) -> T:
+        """保护旧文件房间和图片归档写入，冻结后不接受旧连接的迟到数据。"""
+        routed = self._routed_gateway(self._workspace_route(workspace_id))
+        if routed is not None:
+            return routed.legacy_external_write(workspace_id, action)
+        if not self._database_url:
+            with legacy_file_transfer_lock:
+                workspace = self._file_get_workspace(workspace_id)
+                if workspace and (workspace.encrypted_payload.startswith(LEGACY_FROZEN_PREFIX)
+                                  or is_encrypted_workspace(workspace.encrypted_payload)):
+                    raise EncryptedStoreError(423, "legacy workspace writes are frozen")
+                return action()
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock_shared(hashtext(%s), %s)", (workspace_id, LEGACY_TRANSFER_LOCK_NAMESPACE))
+            cur.execute("SELECT encrypted_payload FROM workspaces WHERE workspace_id = %s", (workspace_id,))
+            row = cur.fetchone()
+            if row and (row[0].startswith(LEGACY_FROZEN_PREFIX) or is_encrypted_workspace(row[0])):
+                raise EncryptedStoreError(423, "legacy workspace writes are frozen")
+            return action()
+
     def _routed_gateway(self, route: WorkspaceRouteRecord | None) -> DatabaseGateway | None:
         if route is None or not route.database_url_ciphertext:
             return None
@@ -390,9 +429,12 @@ class DatabaseGateway:
                 row = cur.fetchone()
                 return int(row[0]) if row else 0
 
-    def insert_workspace_with_owner_limit(self, record: WorkspaceRecord, max_workspaces: int) -> WorkspaceRecord | None:
+    def insert_workspace_with_owner_limit(
+        self, record: WorkspaceRecord, max_workspaces: int, *, encrypted_state: dict | None = None,
+    ) -> WorkspaceRecord | None:
+        """保留所有者工作区配额，同一事务可以写入 V2 工作区的首批密文。"""
         if not self._database_url:
-            return self._file_insert_workspace_with_owner_limit(record, max_workspaces)
+            return self._file_insert_workspace_with_owner_limit(record, max_workspaces, encrypted_state=encrypted_state)
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (record.owner_user_id,))
@@ -415,6 +457,7 @@ class DatabaseGateway:
                       plan, billing_status, stripe_customer_id, stripe_subscription_id
                     )
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (workspace_id) DO NOTHING
                     """,
                     (
                         record.workspace_id,
@@ -428,12 +471,17 @@ class DatabaseGateway:
                         record.stripe_subscription_id,
                     ),
                 )
+                if cur.rowcount == 0:
+                    raise EncryptedStoreError(409, "workspace ID already registered")
+                if encrypted_state is not None:
+                    insert_encrypted_state(cur, record.workspace_id, encrypted_state)
             conn.commit()
         return record
 
-    def insert_workspace(self, record: WorkspaceRecord) -> WorkspaceRecord:
+    def insert_workspace(self, record: WorkspaceRecord, *, encrypted_state: dict | None = None) -> WorkspaceRecord:
+        """付费工作区与其首批密文在目标数据库中一次提交。"""
         if not self._database_url:
-            return self._file_insert_workspace(record)
+            return self._file_insert_workspace(record, encrypted_state=encrypted_state)
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -457,6 +505,10 @@ class DatabaseGateway:
                         record.stripe_subscription_id,
                     ),
                 )
+                if encrypted_state is not None:
+                    if cur.rowcount != 1:
+                        raise EncryptedStoreError(409, "workspace ID already registered")
+                    insert_encrypted_state(cur, record.workspace_id, encrypted_state)
             conn.commit()
         return record
 
@@ -464,6 +516,8 @@ class DatabaseGateway:
         self,
         record: WorkspaceRecord,
         route: WorkspaceRouteRecord,
+        *,
+        encrypted_state: dict | None = None,
     ) -> WorkspaceRecord:
         # Persist routing first. If the customer database is temporarily
         # unavailable, the same claimed Checkout Session can safely retry and
@@ -471,7 +525,7 @@ class DatabaseGateway:
         self.save_workspace_route(route)
         routed = self._routed_gateway(route)
         target = routed or self
-        target.insert_workspace(record)
+        target.insert_workspace(record, encrypted_state=encrypted_state)
         if routed is not None:
             self._route_gateways[route.workspace_id] = routed
         return record
@@ -520,21 +574,23 @@ class DatabaseGateway:
         self,
         record: WorkspaceRecord,
         expected_encrypted_payload: str,
+        *,
+        revoke_member_sessions: bool = False,
     ) -> WorkspaceRecord | None:
         """Persist only when the workspace has not changed since it was read."""
         routed = self._routed_gateway(self._workspace_route(record.workspace_id))
         if routed is not None:
-            return routed.compare_and_swap_workspace(record, expected_encrypted_payload)
+            return routed.compare_and_swap_workspace(record, expected_encrypted_payload, revoke_member_sessions=revoke_member_sessions)
         if not self._database_url:
-            return self._file_compare_and_swap_workspace(record, expected_encrypted_payload)
+            return self._file_compare_and_swap_workspace(record, expected_encrypted_payload, revoke_member_sessions)
         active_conn = self._transaction_connection.get()
         if active_conn is not None:
             return self._compare_and_swap_workspace_on_connection(
-                active_conn, record, expected_encrypted_payload
+                active_conn, record, expected_encrypted_payload, revoke_member_sessions,
             )
         with self._connect() as conn:
             saved = self._compare_and_swap_workspace_on_connection(
-                conn, record, expected_encrypted_payload
+                conn, record, expected_encrypted_payload, revoke_member_sessions,
             )
             if saved is None:
                 conn.rollback()
@@ -547,6 +603,7 @@ class DatabaseGateway:
         conn: Any,
         record: WorkspaceRecord,
         expected_encrypted_payload: str,
+        revoke_member_sessions: bool = False,
     ) -> WorkspaceRecord | None:
         with conn.cursor() as cur:
             cur.execute(
@@ -559,7 +616,8 @@ class DatabaseGateway:
                         plan = %s,
                         billing_status = %s,
                         stripe_customer_id = %s,
-                        stripe_subscription_id = %s
+                        stripe_subscription_id = %s,
+                        member_auth = CASE WHEN %s THEN member_auth - 'sessions' ELSE member_auth END
                     WHERE workspace_id = %s
                       AND encrypted_payload = %s
                     """,
@@ -572,6 +630,7 @@ class DatabaseGateway:
                         record.billing_status,
                         record.stripe_customer_id,
                         record.stripe_subscription_id,
+                        revoke_member_sessions,
                         record.workspace_id,
                         expected_encrypted_payload,
                     ),
@@ -646,6 +705,12 @@ class DatabaseGateway:
         mutate: Callable[[CollaborativeRoomRecord | None], CollaborativeRoomMutation],
     ) -> T:
         with conn.cursor() as cur:
+            # 迁移冻结与房间写入使用相同的工作区级锁，避免旧 WebSocket 在导出后继续写入。
+            cur.execute("SELECT pg_advisory_xact_lock_shared(hashtext(%s), %s)", (workspace_id, LEGACY_TRANSFER_LOCK_NAMESPACE))
+            cur.execute("SELECT encrypted_payload FROM workspaces WHERE workspace_id = %s", (workspace_id,))
+            workspace = cur.fetchone()
+            if workspace and (workspace[0].startswith(LEGACY_FROZEN_PREFIX) or is_encrypted_workspace(workspace[0])):
+                raise EncryptedStoreError(423, "legacy workspace writes are frozen")
             cur.execute(
                     "SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
                     (workspace_id, item_id),
@@ -1031,15 +1096,26 @@ class DatabaseGateway:
                     for row in cur.fetchall()
                 ]
 
-    def save_paid_checkout(self, checkout: PaidCheckoutRecord) -> None:
+    def save_paid_checkout(self, checkout: PaidCheckoutRecord) -> PaidCheckoutRecord:
+        """原子合并轮询和回调结果，保留已确认的付款与已经绑定的工作区。"""
         if not self._routing_enabled:
             raise RuntimeError("billing control storage is unavailable")
         if not self._database_url:
             with self._lock:
                 control = self._read_control_records_unlocked()
-                control["paid_checkouts"][checkout.checkout_session_id] = checkout.model_dump()
+                checkouts = control["paid_checkouts"]
+                previous = checkouts.get(checkout.checkout_session_id, {})
+                old_status = previous.get("status")
+                if old_status == "paid" or (old_status == "failed" and checkout.status in {"open", "pending", "complete"}):
+                    checkout = checkout.model_copy(update={"status": old_status})
+                checkout = checkout.model_copy(update={
+                    "consumed_workspace_id": previous.get("consumed_workspace_id") or checkout.consumed_workspace_id,
+                    "stripe_customer_id": checkout.stripe_customer_id or previous.get("stripe_customer_id"),
+                    "stripe_subscription_id": checkout.stripe_subscription_id or previous.get("stripe_subscription_id"),
+                })
+                checkouts[checkout.checkout_session_id] = checkout.model_dump()
                 self._write_control_records_unlocked(control)
-            return
+            return checkout
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -1050,11 +1126,16 @@ class DatabaseGateway:
                       created_at, updated_at
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (checkout_session_id) DO UPDATE
-                    SET status = EXCLUDED.status,
+                    SET status = CASE
+                          WHEN paid_workspace_checkouts.status = 'paid' THEN 'paid'
+                          WHEN paid_workspace_checkouts.status = 'failed' AND EXCLUDED.status IN ('open', 'pending', 'complete') THEN 'failed'
+                          ELSE EXCLUDED.status
+                        END,
                         stripe_customer_id = COALESCE(EXCLUDED.stripe_customer_id, paid_workspace_checkouts.stripe_customer_id),
                         stripe_subscription_id = COALESCE(EXCLUDED.stripe_subscription_id, paid_workspace_checkouts.stripe_subscription_id),
-                        consumed_workspace_id = COALESCE(EXCLUDED.consumed_workspace_id, paid_workspace_checkouts.consumed_workspace_id),
+                        consumed_workspace_id = COALESCE(paid_workspace_checkouts.consumed_workspace_id, EXCLUDED.consumed_workspace_id),
                         updated_at = EXCLUDED.updated_at
+                    RETURNING status, stripe_customer_id, stripe_subscription_id, consumed_workspace_id
                     """,
                     (
                         checkout.purchase_token,
@@ -1068,7 +1149,15 @@ class DatabaseGateway:
                         checkout.updated_at,
                     ),
                 )
+                row = cur.fetchone()
             conn.commit()
+        assert row is not None
+        return checkout.model_copy(update={
+            "status": row[0],
+            "stripe_customer_id": row[1],
+            "stripe_subscription_id": row[2],
+            "consumed_workspace_id": row[3],
+        })
 
     def get_paid_checkout(self, checkout_session_id: str) -> PaidCheckoutRecord | None:
         if not self._database_url:
@@ -1327,9 +1416,13 @@ class DatabaseGateway:
         self,
         record: WorkspaceRecord,
         max_workspaces: int,
+        *,
+        encrypted_state: dict | None = None,
     ) -> WorkspaceRecord | None:
         with self._lock:
             records = self._read_file_records()
+            if record.workspace_id in records:
+                raise EncryptedStoreError(409, "workspace ID already registered")
             owned_count = sum(
                 1
                 for entry in records.values()
@@ -1337,21 +1430,29 @@ class DatabaseGateway:
             )
             if owned_count >= max_workspaces:
                 return None
-            records[record.workspace_id] = record.model_dump()
+            data = record.model_dump()
+            if encrypted_state is not None:
+                data["_v2"] = encrypted_state
+            records[record.workspace_id] = data
             self._write_file_records(records)
         return record
 
-    def _file_insert_workspace(self, record: WorkspaceRecord) -> WorkspaceRecord:
+    def _file_insert_workspace(self, record: WorkspaceRecord, *, encrypted_state: dict | None = None) -> WorkspaceRecord:
         with self._lock:
             records = self._read_file_records()
-            records.setdefault(record.workspace_id, record.model_dump())
+            if encrypted_state is not None and record.workspace_id in records:
+                raise EncryptedStoreError(409, "workspace ID already registered")
+            data = record.model_dump()
+            if encrypted_state is not None:
+                data["_v2"] = encrypted_state
+            records.setdefault(record.workspace_id, data)
             self._write_file_records(records)
         return record
 
     def _file_upsert_workspace(self, record: WorkspaceRecord) -> WorkspaceRecord:
         with self._lock:
             records = self._read_file_records()
-            records[record.workspace_id] = record.model_dump()
+            records[record.workspace_id] = {**records.get(record.workspace_id, {}), **record.model_dump()}
             self._write_file_records(records)
         return record
 
@@ -1359,12 +1460,16 @@ class DatabaseGateway:
         self,
         record: WorkspaceRecord,
         expected_encrypted_payload: str,
+        revoke_member_sessions: bool = False,
     ) -> WorkspaceRecord | None:
         with self._lock:
             records = self._read_file_records()
             current = records.get(record.workspace_id)
             if current is None or current.get("encrypted_payload") != expected_encrypted_payload:
                 return None
-            records[record.workspace_id] = record.model_dump()
+            next_record = {**current, **record.model_dump()}
+            if revoke_member_sessions and "_member_auth" in next_record:
+                next_record["_member_auth"].pop("sessions", None)
+            records[record.workspace_id] = next_record
             self._write_file_records(records)
         return record

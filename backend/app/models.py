@@ -323,6 +323,7 @@ class WorkspaceRelayJoinResponse(BaseModel):
     workspace_id: str
     ticket: str
     expires_at: str
+    archive_upload: bool = False
 
 
 class WorkspaceCollabJoinResponse(BaseModel):

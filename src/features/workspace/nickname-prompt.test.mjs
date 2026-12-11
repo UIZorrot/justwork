@@ -8,7 +8,7 @@ test("workspace nickname prompt is scoped to current user in current workspace",
 
   for (const required of [
     "workspaceNicknameMapKey",
-    "getWorkspaceNickname(workspaceId, identity.userId)",
+    "getWorkspaceNickname(workspaceId, identity.userId, localStorageArea)",
     "setWorkspaceNickname(workspaceId, identity.userId",
     "const ensureNickname",
     "openNicknamePrompt",

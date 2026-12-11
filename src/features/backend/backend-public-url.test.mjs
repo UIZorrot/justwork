@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 
-const PUBLIC_BACKEND_URL = "https://api.tool.justwork.txzy.net";
+const PUBLIC_BACKEND_URL = "https://justworkapi.txzy.net";
 
 test("extension defaults and host permissions target the public backend", async () => {
   const config = await readFile(path.resolve("src/shared/backend-config.ts"), "utf8");

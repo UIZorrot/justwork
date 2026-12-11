@@ -11,7 +11,11 @@ test("programmatic and bootstrap editor writes advance save dedupe baselines", a
   );
   assert.match(
     source,
-    /if \(!editorReady\) \{[\s\S]*lastInputMarkdown = markdown;[\s\S]*lastEmittedMarkdown = markdown;[\s\S]*return;/,
+    /if \(!editorReady \|\| programmaticRenderInputVersion === trustedNativeInputVersion\) return;/,
+  );
+  assert.match(
+    source,
+    /after: \(\) => \{[\s\S]*applyMarkdown\(startingMarkdown, false\)/,
   );
   assert.match(
     source,

@@ -58,6 +58,7 @@ class CollaborativeRelayHub:
         writable: bool,
         encryption_key: bytes,
         protocol_version: int,
+        session_hash: str | None = None,
     ) -> tuple[str, str]:
         expires_at = time.time() + self._ticket_ttl_seconds
         claims = json.dumps({
@@ -68,6 +69,7 @@ class CollaborativeRelayHub:
             "encryptionKey": base64.urlsafe_b64encode(encryption_key).decode("ascii"),
             "protocolVersion": protocol_version,
             "expiresAt": expires_at,
+            "memberSession": session_hash,
         }, separators=(",", ":")).encode("utf-8")
         nonce = secrets.token_bytes(12)
         encrypted = AESGCM(self._ticket_key_bytes).encrypt(
@@ -78,7 +80,7 @@ class CollaborativeRelayHub:
 
     async def validate_ticket(
         self, workspace_id: str, item_id: str, ticket: str
-    ) -> tuple[str, bool, bytes, int] | None:
+    ) -> tuple[str, bool, bytes, int, str | None] | None:
         try:
             padded = ticket + ("=" * ((4 - len(ticket) % 4) % 4))
             packed = base64.urlsafe_b64decode(padded.encode("ascii"))
@@ -96,6 +98,7 @@ class CollaborativeRelayHub:
                 bool(claims["writable"]),
                 base64.urlsafe_b64decode(str(claims["encryptionKey"]).encode("ascii")),
                 int(claims.get("protocolVersion", 1)),
+                claims.get("memberSession"),
             )
         except Exception:  # noqa: BLE001 - invalid tickets are authentication failures
             return None

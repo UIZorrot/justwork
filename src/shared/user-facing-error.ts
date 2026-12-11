@@ -15,6 +15,8 @@ export function formatBackendOrUnknownError(err: unknown): string {
 
 function mapBackendApiError(e: BackendApiError): string {
   switch (e.code) {
+    case "cloudflare_challenge":
+      return `Cloudflare 要求浏览器验证，Agent/API 连接需要管理员调整边缘规则；请保留此信息用于排查。${e.message}`;
     case "invalid_workspace_password":
       return "工作区密码不正确，请检查后重试。";
     case "unauthorized":

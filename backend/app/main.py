@@ -23,12 +23,19 @@ if load_dotenv:
     load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel
 from fastapi.responses import JSONResponse, HTMLResponse, PlainTextResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from diff_match_patch import diff_match_patch
 
 from .db_gateway import DatabaseGateway, DatabaseUnavailableError
+from .encrypted_api import build_encrypted_router
+from .encrypted_models import LEGACY_FROZEN_PREFIX, WORKSPACE_V2_PREFIX, EncryptedPaidCreateRequest, is_encrypted_workspace
+from .encrypted_store import EncryptedStoreError, initialize_encrypted_state
+from .member_auth import MEMBER_SESSION_HEADER, build_member_router, digest as member_session_digest, membership_session, membership_ticket_valid
+from .encrypted_watch import encrypted_watch_key
 from .billing import BillingConfigurationError, BillingProviderError, StripeBillingService
 from .database_routing import (
     DatabaseRoutingConfigurationError,
@@ -97,7 +104,7 @@ from .models import (
     WorkspaceUpsertRequest,
     WorkspaceRouteRecord,
 )
-from .image_assets import get_image_asset_archive, reset_image_asset_archive_for_tests as reset_image_asset_archive_hub_for_tests
+from .image_assets import MAX_IMAGE_BYTES, decode_image_gzip, get_image_asset_archive, reset_image_asset_archive_for_tests as reset_image_asset_archive_hub_for_tests
 from .image_relay import get_image_relay_hub, parse_relay_payload, reset_image_relay_for_tests as reset_image_relay_hub_for_tests
 from .write_signing import verify_signed_write_body
 from .workspace_crypto import (
@@ -469,12 +476,64 @@ def _disconnect_collaborative_item_clients(workspace_id: str, item_id: str) -> N
         pass
 
 
-def require_backend_token(authorization: str | None = Header(default=None)) -> None:
-    if not _backend_token:
-        return
-    expected = f"Bearer {_backend_token}"
-    if authorization != expected:
+def require_backend_token(
+    request: Request, authorization: str | None = Header(default=None),
+    gateway: DatabaseGateway = Depends(get_gateway),
+) -> None:
+    """保留部署级令牌，并给已启用成员身份的工作区验证单独的登录会话。"""
+    if _backend_token and authorization != f"Bearer {_backend_token}":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="unauthorized")
+    parts = request.url.path.split("/")
+    if len(parts) >= 4 and parts[1] in {"v1", "v2"} and parts[2] == "workspaces" and parts[3].startswith("workspace_"):
+        token = request.headers.get(MEMBER_SESSION_HEADER)
+        required, actor = membership_session(gateway, parts[3], token)
+        if required and not actor:
+            raise EncryptedStoreError(401, "member login required")
+        request.state.member_actor = actor
+        request.state.member_session_hash = member_session_digest(token) if actor and token else None
+
+
+app.include_router(build_encrypted_router(
+    get_gateway,
+    require_backend_token,
+    lambda record: _quota_limits(_quota_plan_for_workspace(record)),
+    lambda record: _history_limit_for_plan(_quota_plan_for_workspace(record)),
+    MAX_WORKSPACES_PER_OWNER,
+    encrypted_watch_key,
+    _disconnect_workspace_realtime_clients,
+))
+
+
+@app.exception_handler(RequestValidationError)
+async def encrypted_request_validation_handler(request: Request, exc: RequestValidationError) -> Response:
+    """V2 拒绝意外发送的明文字段，响应中也不回显请求内容。"""
+    if request.url.path.startswith(("/v2/", "/v1/member-auth/")):
+        payload = ErrorResponse(error=ErrorBody(code="invalid_encrypted_request", message="invalid encrypted request"))
+        return JSONResponse(status_code=422, content=payload.model_dump())
+    return await request_validation_exception_handler(request, exc)
+
+
+@app.middleware("http")
+async def limit_encrypted_http_payload(request: Request, call_next):
+    """在 JSON 解析前限制 V2 请求体，限制大密文批次对进程内存的占用。"""
+    if not request.url.path.startswith(("/v2/", "/v1/member-auth/")):
+        return await call_next(request)
+    limit = 18 * 1024 * 1024
+    try:
+        length = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        return JSONResponse({"ok": False, "error": {"code": "invalid_encrypted_request", "message": "invalid content length"}}, status_code=400)
+    if length < 0 or length > limit:
+        return JSONResponse({"ok": False, "error": {"code": "encrypted_payload_too_large", "message": "encrypted payload too large"}}, status_code=413)
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(EncryptedStoreError)
+async def encrypted_store_exception_handler(request: Request, exc: EncryptedStoreError) -> JSONResponse:
+    """保留密文存储业务状态，使用现有前端识别的错误外壳。"""
+    return await http_exception_handler(request, HTTPException(status_code=exc.status, detail=str(exc)))
 
 
 @app.exception_handler(HTTPException)
@@ -559,6 +618,11 @@ def summarize_workspace(record: WorkspaceRecord) -> WorkspaceSummary:
 
 
 def load_decrypted_state(record: WorkspaceRecord, password: str) -> dict:
+    """旧版服务端解密只接受活跃 V1 载荷，避免任何旧调用路径处理 V2 密钥包。"""
+    if is_encrypted_workspace(record.encrypted_payload):
+        raise HTTPException(status_code=426, detail="encrypted workspace client required")
+    if record.encrypted_payload.startswith(LEGACY_FROZEN_PREFIX):
+        raise HTTPException(status_code=423, detail="legacy workspace migration in progress")
     try:
         state = decrypt_workspace_payload(record.encrypted_payload, password)
         if isinstance(state, dict):
@@ -573,19 +637,28 @@ def load_decrypted_state(record: WorkspaceRecord, password: str) -> dict:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="invalid stored workspace state") from exc
 
 
+app.include_router(build_member_router(
+    get_gateway, require_backend_token, load_decrypted_state, _disconnect_workspace_realtime_clients,
+))
+
+
 def actor_from_body(
     body: BaseModel,
     request: Request,
     workspace_id: str,
     target_id: str,
 ) -> tuple[str | None, bool, str | None]:
-    return verify_signed_write_body(
+    actor, signed, signature = verify_signed_write_body(
         body,
         method=request.method,
         path=request.url.path,
         workspace_id=workspace_id,
         target_id=target_id,
     )
+    member = getattr(request.state, "member_actor", None)
+    if member and actor and actor != member:
+        raise EncryptedStoreError(403, "member identity does not match session")
+    return member or actor, signed, signature
 
 
 def client_mutation_id_from_body(body: BaseModel) -> str | None:
@@ -700,9 +773,14 @@ def require_expected_revision(state_payload: dict, item_id: str, expected_revisi
 
 
 def require_workspace(gateway: DatabaseGateway, workspace_id: str) -> WorkspaceRecord:
+    """仅供旧版接口使用，升级后的工作区必须经过 V2 设备鉴权。"""
     workspace = gateway.get_workspace(workspace_id)
     if workspace is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="workspace not found")
+    if is_encrypted_workspace(workspace.encrypted_payload):
+        raise HTTPException(status_code=426, detail="encrypted workspace client required")
+    if workspace.encrypted_payload.startswith(LEGACY_FROZEN_PREFIX):
+        raise HTTPException(status_code=423, detail="legacy workspace migration in progress")
     return workspace
 
 
@@ -735,6 +813,7 @@ def save_state(
     actor_user_id: str | None = None,
     deferred_notifications: list[Callable[[], None]] | None = None,
     enforce_quotas: bool = True,
+    revoke_member_sessions: bool = False,
 ) -> WorkspaceRecord:
     next_owner_nickname = record.owner_nickname if owner_nickname is None else owner_nickname
     ensure_workspace_members(state_payload, record.owner_user_id, next_owner_nickname)
@@ -767,7 +846,9 @@ def save_state(
         stripe_subscription_id=record.stripe_subscription_id,
         custom_database=record.custom_database,
     )
-    saved = gateway.compare_and_swap_workspace(next_record, record.encrypted_payload)
+    saved = gateway.compare_and_swap_workspace(
+        next_record, record.encrypted_payload, revoke_member_sessions=revoke_member_sessions,
+    )
     if saved is None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="workspace write conflict")
     gateway.publish_workspace_event(
@@ -840,8 +921,7 @@ def _sync_paid_checkout(
             "updated_at": now_iso(),
         }
     )
-    gateway.save_paid_checkout(updated)
-    return updated, session
+    return gateway.save_paid_checkout(updated), session
 
 
 @app.get("/v1/billing/paid-workspace/config", response_model=PaidWorkspaceBillingConfigResponse)
@@ -980,6 +1060,59 @@ def complete_paid_workspace(
         except DatabaseUnavailableError:
             raise
         return _workspace_create_response(saved, state_payload)
+
+
+@app.post("/v2/workspaces/paid/complete")
+def complete_encrypted_paid_workspace(
+    body: EncryptedPaidCreateRequest,
+    request: Request,
+    _: None = Depends(require_backend_token),
+    gateway: DatabaseGateway = Depends(get_gateway),
+) -> dict:
+    """验证签名和已付款订单，然后把首批 V2 密文写入指定数据库。"""
+    actor_id, signed, _ = actor_from_body(body, request, body.workspace_id, "")
+    if not signed or actor_id is None:
+        raise EncryptedStoreError(401, "signed device request required")
+    with _paid_completion_lock:
+        checkout, _ = _sync_paid_checkout(gateway, get_billing_service(), body.checkout_session_id)
+        if checkout.owner_user_id != actor_id or checkout.status != "paid":
+            raise EncryptedStoreError(409, "paid checkout is not complete")
+        if checkout.consumed_workspace_id and checkout.consumed_workspace_id != body.workspace_id:
+            raise EncryptedStoreError(409, "paid checkout already assigned to another workspace")
+        payload = WORKSPACE_V2_PREFIX + body.envelope.model_dump_json(exclude_none=True)
+        existing = gateway.get_workspace(body.workspace_id)
+        if existing is not None:
+            if existing.owner_user_id == actor_id and existing.encrypted_payload == payload:
+                return {"ok": True, "workspace_id": body.workspace_id}
+            raise EncryptedStoreError(409, "workspace ID already registered")
+        database_url_ciphertext = None
+        if body.custom_database_url:
+            try:
+                database_url_ciphertext = encrypt_database_url(validate_custom_database_url(body.custom_database_url))
+            except ValueError as error:
+                raise EncryptedStoreError(400, "invalid custom database URL") from error
+            except DatabaseRoutingConfigurationError as error:
+                raise EncryptedStoreError(503, "custom database is unavailable") from error
+        try:
+            claimed = gateway.claim_paid_checkout(body.checkout_session_id, actor_id, body.workspace_id, now_iso())
+        except ValueError as error:
+            raise EncryptedStoreError(409, "paid checkout is no longer available") from error
+        if claimed.consumed_workspace_id != body.workspace_id:
+            raise EncryptedStoreError(409, "paid checkout already assigned to another workspace")
+        created = now_iso()
+        record = WorkspaceRecord(
+            workspace_id=body.workspace_id, owner_user_id=actor_id, encrypted_payload=payload, updated_at=created,
+            plan=QUOTA_PLAN_PAID, billing_status="paid", stripe_customer_id=claimed.stripe_customer_id,
+            stripe_subscription_id=claimed.stripe_subscription_id, custom_database=database_url_ciphertext is not None,
+        )
+        state = initialize_encrypted_state(body.records, _quota_limits(_quota_plan_for_workspace(record))["workspace_max_bytes"])
+        route = WorkspaceRouteRecord(
+            workspace_id=body.workspace_id, owner_user_id=actor_id, billing_status="paid",
+            stripe_customer_id=claimed.stripe_customer_id, stripe_subscription_id=claimed.stripe_subscription_id,
+            database_url_ciphertext=database_url_ciphertext, updated_at=created,
+        )
+        gateway.insert_paid_workspace(record, route, encrypted_state=state)
+        return {"ok": True, "workspace_id": body.workspace_id}
 
 
 @app.post("/v1/billing/stripe/webhook")
@@ -1145,8 +1278,9 @@ def change_workspace_password(
         ensure_workspace_members(state_payload, record.owner_user_id, record.owner_nickname)
         members = normalize_workspace_members(state_payload.get("members"))
         owner_member = members[record.owner_user_id]
-    removed_member_count = max(0, len(members) - 1)
-    state_payload["members"] = {record.owner_user_id: owner_member}
+    member_auth_active = bool(getattr(request.state, "member_actor", None))
+    removed_member_count = 0 if member_auth_active else max(0, len(members) - 1)
+    state_payload["members"] = members if member_auth_active else {record.owner_user_id: owner_member}
     next_revision = current_revision + 1
     state_payload["workspaceRevision"] = next_revision
     workspace_title = get_workspace_title(state_payload, workspace_id)
@@ -1198,6 +1332,7 @@ def change_workspace_password(
             body.new_password,
             actor_user_id=actor_user_id,
             enforce_quotas=False,
+            revoke_member_sessions=True,
         )
     except Exception:
         # A workspace CAS can still lose to an unrelated concurrent metadata
@@ -1238,6 +1373,7 @@ def change_workspace_password(
 async def join_workspace_relay(
     workspace_id: str,
     body: WorkspaceRelayJoinRequest,
+    request: Request,
     _: None = Depends(require_backend_token),
     gateway: DatabaseGateway = Depends(get_gateway),
 ) -> WorkspaceRelayJoinResponse:
@@ -1250,8 +1386,88 @@ async def join_workspace_relay(
     # committed invalidation.
     await asyncio.to_thread(validate_workspace)
     hub = get_image_relay_hub()
-    ticket, expires_at = await hub.issue_ticket(workspace_id)
-    return WorkspaceRelayJoinResponse(ok=True, workspace_id=workspace_id, ticket=ticket, expires_at=expires_at)
+    ticket, expires_at = await hub.issue_ticket(workspace_id, getattr(request.state, "member_session_hash", None))
+    return WorkspaceRelayJoinResponse(
+        ok=True, workspace_id=workspace_id, ticket=ticket, expires_at=expires_at, archive_upload=True,
+    )
+
+
+async def _authorize_image_archive(workspace_id: str, asset_id: str, request: Request, gateway: DatabaseGateway) -> None:
+    """归档与原中继共用工作区票据和成员撤销检查，图片路径只接受完整的 SHA-256。"""
+    if len(asset_id) != 64 or any(c not in "0123456789abcdef" for c in asset_id):
+        raise HTTPException(status_code=422, detail="invalid image hash")
+    hub = get_image_relay_hub()
+    ticket = request.headers.get("X-JustWork-Relay-Ticket", "")
+    session_hash = await hub.validate_ticket(workspace_id, ticket)
+    if session_hash is None or not await asyncio.to_thread(membership_ticket_valid, gateway, workspace_id, session_hash):
+        raise HTTPException(status_code=401, detail="invalid image archive ticket")
+
+
+@app.get("/v1/image-archive/{workspace_id}/{asset_id}")
+async def download_workspace_image(
+    workspace_id: str, asset_id: str, request: Request,
+    gateway: DatabaseGateway = Depends(get_gateway),
+) -> Response:
+    """直接从持久化归档取回原图，来源设备和 WebSocket 均可离线。"""
+    await _authorize_image_archive(workspace_id, asset_id, request, gateway)
+    archive = get_image_asset_archive()
+    entry = await asyncio.to_thread(gateway.legacy_external_write, workspace_id, lambda: archive.get(workspace_id, asset_id))
+    if entry is None:
+        raise HTTPException(status_code=404, detail="image not archived")
+    metadata = base64.b64encode(json.dumps(entry["meta"], ensure_ascii=False).encode("utf-8")).decode("ascii")
+    return Response(entry["bytes"], media_type="application/octet-stream", headers={
+        "X-JustWork-Image-Metadata": metadata,
+        "Access-Control-Expose-Headers": "X-JustWork-Image-Metadata",
+        "Cache-Control": "private, no-store",
+    })
+
+
+@app.put("/v1/image-archive/{workspace_id}/{asset_id}")
+async def upload_workspace_image(
+    workspace_id: str, asset_id: str, request: Request,
+    gateway: DatabaseGateway = Depends(get_gateway),
+) -> dict[str, bool]:
+    """图片在入库前校验原始大小和哈希，成功落盘后才通知接收端。"""
+    await _authorize_image_archive(workspace_id, asset_id, request, gateway)
+
+    metadata = request.headers.get("X-JustWork-Image-Metadata", "")
+    encoding = request.headers.get("X-JustWork-Image-Encoding", "identity")
+    try:
+        if len(metadata) > 8192 or encoding not in {"identity", "gzip"}:
+            raise ValueError("invalid image headers")
+        meta = json.loads(base64.b64decode(metadata, validate=True))
+        if not isinstance(meta, dict):
+            raise ValueError("invalid image metadata")
+        size = meta.get("sizeBytes")
+        if (meta.get("workspaceId") != workspace_id or meta.get("assetId") != asset_id
+                or meta.get("sha256") != asset_id or not isinstance(meta.get("mimeType"), str)
+                or type(size) is not int or not 0 <= size <= MAX_IMAGE_BYTES):
+            raise ValueError("invalid image metadata")
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="invalid image metadata") from error
+
+    payload = bytearray()
+    async for chunk in request.stream():
+        if len(payload) + len(chunk) > size:
+            raise HTTPException(status_code=413, detail="image exceeds its declared size")
+        payload.extend(chunk)
+
+    def archive_image() -> None:
+        content = bytes(payload)
+        compressed = content if encoding == "gzip" else None
+        original = decode_image_gzip(content, size) if compressed is not None else content
+        if len(original) != size or hashlib.sha256(original).hexdigest() != asset_id:
+            raise ValueError("image integrity check failed")
+        archive = get_image_asset_archive()
+        # 锁仍由旧版工作区的冻结机制管理，迁移期间不会继续写入旧图片。
+        gateway.legacy_external_write(workspace_id, lambda: archive.put(meta, original, compressed))
+
+    try:
+        await asyncio.to_thread(archive_image)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="invalid image data") from error
+    await get_image_relay_hub().broadcast(workspace_id, None, {"type": "asset.manifest", "meta": meta})
+    return {"ok": True}
 
 
 @app.websocket("/v1/workspaces/{workspace_id}/relay")
@@ -1259,17 +1475,18 @@ async def workspace_image_relay(
     websocket: WebSocket,
     workspace_id: str,
     ticket: str,
+    relay_gateway: DatabaseGateway = Depends(get_gateway),
 ) -> None:
     hub = get_image_relay_hub()
     asset_archive = get_image_asset_archive()
     pending_asset_uploads: dict[str, dict[str, object]] = {}
-    if not await hub.validate_ticket(workspace_id, ticket):
+    member_hash = await hub.validate_ticket(workspace_id, ticket)
+    if member_hash is None or not await asyncio.to_thread(membership_ticket_valid, relay_gateway, workspace_id, member_hash):
         await websocket.close(code=4401)
         return
     await websocket.accept()
     collab_send_lock = asyncio.Lock()
     await hub.register(workspace_id, websocket)
-    relay_gateway = get_gateway()
     uses_workspace_events = await asyncio.to_thread(
         relay_gateway.supports_collaborative_storage,
         workspace_id,
@@ -1287,6 +1504,9 @@ async def workspace_image_relay(
             while True:
                 had_events = False
                 try:
+                    if not await asyncio.to_thread(membership_ticket_valid, relay_gateway, workspace_id, member_hash):
+                        await websocket.close(code=4403)
+                        return
                     events = await asyncio.to_thread(
                         relay_gateway.workspace_events_since,
                         workspace_id,
@@ -1318,6 +1538,9 @@ async def workspace_image_relay(
     try:
         while True:
             payload = await websocket.receive_json()
+            if member_hash and not await asyncio.to_thread(membership_ticket_valid, relay_gateway, workspace_id, member_hash):
+                await websocket.close(code=4403)
+                return
             parsed = parse_relay_payload(payload)
             if parsed is None:
                 continue
@@ -1356,7 +1579,10 @@ async def workspace_image_relay(
                 if isinstance(meta, dict) and len(chunks) >= total and all(i in chunks for i in range(total)):
                     try:
                         payload_bytes = b"".join(base64.b64decode(chunks[i]) for i in range(total))
-                        asset_archive.put(meta, payload_bytes)
+                        await asyncio.to_thread(
+                            relay_gateway.legacy_external_write, workspace_id,
+                            lambda: asset_archive.put(meta, payload_bytes),
+                        )
                     except Exception:
                         pass
                 await hub.broadcast(workspace_id, websocket, parsed)
@@ -1394,7 +1620,8 @@ async def workspace_image_relay(
             if message_type == "asset.request":
                 asset_id = str(parsed.get("assetId", "")).strip()
                 if asset_id:
-                    cached = asset_archive.get(workspace_id, asset_id)
+                    # 归档读取可能等待磁盘或数据库，避免阻塞实时协作循环。
+                    cached = await anyio_to_thread.run_sync(asset_archive.get, workspace_id, asset_id)
                     if cached is not None:
                         await _send_asset_to_websocket(websocket, cached["meta"], cached["bytes"])
                         continue
@@ -1443,6 +1670,7 @@ async def join_workspace_collab(
     workspace_id: str,
     item_id: str,
     body: WorkspaceCollabJoinRequest,
+    request: Request,
     _: None = Depends(require_backend_token),
     gateway: DatabaseGateway = Depends(get_gateway),
 ) -> WorkspaceCollabJoinResponse:
@@ -1471,6 +1699,7 @@ async def join_workspace_collab(
         writable=body.protocol_version >= 2,
         encryption_key=collaboration_key,
         protocol_version=body.protocol_version,
+        session_hash=getattr(request.state, "member_session_hash", None),
     )
     return WorkspaceCollabJoinResponse(
         ok=True,
@@ -1515,6 +1744,7 @@ async def workspace_collab_relay(
     workspace_id: str,
     item_id: str,
     ticket: str,
+    gateway: DatabaseGateway = Depends(get_gateway),
 ) -> None:
     hub = get_collab_relay_hub()
     store = get_collaborative_update_store()
@@ -1522,7 +1752,10 @@ async def workspace_collab_relay(
     if ticket_state is None:
         await websocket.close(code=4401)
         return
-    room_epoch, writable, collaboration_key, protocol_version = ticket_state
+    room_epoch, writable, collaboration_key, protocol_version, member_hash = ticket_state
+    if not await asyncio.to_thread(membership_ticket_valid, gateway, workspace_id, member_hash):
+        await websocket.close(code=4403)
+        return
     if not await asyncio.to_thread(
         store.epoch_matches,
         workspace_id,
@@ -1562,6 +1795,9 @@ async def workspace_collab_relay(
             while True:
                 had_events = False
                 try:
+                    if not await asyncio.to_thread(membership_ticket_valid, gateway, workspace_id, member_hash):
+                        await websocket.close(code=4403)
+                        return
                     epoch_is_current = await asyncio.to_thread(
                         store.epoch_matches,
                         workspace_id,
@@ -1607,6 +1843,9 @@ async def workspace_collab_relay(
             msg_type = message.get("type")
             if msg_type == "websocket.disconnect":
                 break
+            if member_hash and not await asyncio.to_thread(membership_ticket_valid, gateway, workspace_id, member_hash):
+                await websocket.close(code=4403)
+                return
             payload = message.get("bytes")
             update_id: str | None = None
             if protocol_version >= 3:
@@ -1636,17 +1875,20 @@ async def workspace_collab_relay(
                 # v1 clients may read the canonical room but must persist edits via
                 # the revision-guarded REST markdown delta path.
                 continue
+            def append_legacy_update() -> bool:
+                append = partial(
+                    store.append_update, workspace_id, item_id, next_payload,
+                    expected_epoch=room_epoch, encryption_key=collaboration_key, update_id=update_id,
+                )
+                # PostgreSQL 在房间事务中与冻结同步；文件后端需要同一进程锁。
+                return append() if store._database_gateway(workspace_id) else get_gateway().legacy_external_write(workspace_id, append)
+
             if protocol_version >= 3:
                 try:
-                    inserted = await anyio_to_thread.run_sync(partial(
-                        store.append_update,
-                        workspace_id,
-                        item_id,
-                        next_payload,
-                        expected_epoch=room_epoch,
-                        encryption_key=collaboration_key,
-                        update_id=update_id,
-                    ))
+                    inserted = await anyio_to_thread.run_sync(append_legacy_update)
+                except EncryptedStoreError:
+                    await websocket.close(code=4403)
+                    return
                 except ValueError:
                     async with collab_send_lock:
                         await websocket.send_json({
@@ -1656,18 +1898,13 @@ async def workspace_collab_relay(
                         })
                     continue
             else:
-                # Legacy test/extension clients can close immediately after their
-                # final binary frame. Finish that frame inline so teardown cannot
-                # cancel persistence; HTTP commits no longer call back into the
-                # event loop while holding this room lock.
-                inserted = store.append_update(
-                    workspace_id,
-                    item_id,
-                    next_payload,
-                    expected_epoch=room_epoch,
-                    encryption_key=collaboration_key,
-                    update_id=update_id,
-                )
+                # 旧客户端可能在最后一帧发出后立即断开。AnyIO 默认等待写入完成，
+                # 并把存储调用放在工作线程，避免拖慢其他实时连接。
+                try:
+                    inserted = await anyio_to_thread.run_sync(append_legacy_update)
+                except EncryptedStoreError:
+                    await websocket.close(code=4403)
+                    return
             if protocol_version >= 3 and update_id is not None:
                 async with collab_send_lock:
                     await websocket.send_json({
@@ -1989,6 +2226,20 @@ def update_workspace_settings(
     return WorkspaceSettingsResponse(ok=True, workspace_id=workspace_id, title=title, revision=revision)
 
 
+def with_live_document_content(workspace_id: str, doc: dict, password: str) -> dict:
+    """把协作房间已确认的内容合到 V1 读结果；修订号仍用于 REST 写入校验。"""
+    kind = doc.get("kind")
+    if kind not in {"page", "table", "board"}:
+        return doc
+    live = get_collaborative_update_store().read_document_content(
+        workspace_id, doc["id"], cached_workspace_collaboration_key(workspace_id, password),
+    )
+    if live is None:
+        return doc
+    markdown, content = live
+    return {**doc, "markdown": markdown} if kind == "page" else {**doc, "content": content}
+
+
 @app.post("/v1/workspaces/{workspace_id}/items/{item_id}", response_model=WorkspaceItemResponse)
 def get_workspace_item(
     workspace_id: str,
@@ -2002,7 +2253,9 @@ def get_workspace_item(
     doc = find_doc(state_payload, item_id)
     if doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="item not found")
-    return WorkspaceItemResponse(ok=True, workspace_id=workspace_id, item=item_view(doc))
+    return WorkspaceItemResponse(
+        ok=True, workspace_id=workspace_id, item=item_view(with_live_document_content(workspace_id, doc, body.password)),
+    )
 
 
 @app.post("/v1/workspaces/{workspace_id}/items/{item_id}/share", response_model=WorkspaceShareCreateResponse)
@@ -2505,7 +2758,7 @@ def get_workspace_item_outline(
         ok=True,
         workspace_id=workspace_id,
         item_id=item_id,
-        headings=outline(doc.get("markdown", "")),
+        headings=outline(with_live_document_content(workspace_id, doc, body.password).get("markdown", "")),
     )
 
 
@@ -2532,7 +2785,11 @@ def patch_workspace_item(
             preview_markdown=str(recorded_entry.get("previewMarkdown", "")),
         )
     try:
-        before_doc = dict(require_expected_revision(state_payload, item_id, body.expected_revision))
+        current = require_expected_revision(state_payload, item_id, body.expected_revision)
+        # Agent 的局部替换与读取使用同一份实时正文，避免在旧存档里搜索不到刚保存的文本。
+        before_doc = with_live_document_content(workspace_id, current, body.password)
+        current.update(before_doc)
+        before_doc = dict(before_doc)
         doc, changed, preview = patch_doc(
             state_payload,
             item_id,
@@ -2619,6 +2876,8 @@ def get_workspace(
     gateway: DatabaseGateway = Depends(get_gateway),
 ) -> WorkspaceGetResponse:
     workspace = gateway.get_workspace(workspace_id)
+    if workspace is not None and is_encrypted_workspace(workspace.encrypted_payload):
+        raise HTTPException(status_code=426, detail="encrypted workspace client required")
     return WorkspaceGetResponse(ok=True, workspace=workspace)
 
 

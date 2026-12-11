@@ -5,6 +5,8 @@ export const STORAGE_KEYS = {
   DOCS_V1: "justwork.docs.v1",
   BRIDGE_SETTINGS: "justwork.bridge.settings",
   LAST_BACKEND_WORKSPACE_ID: "justwork.backend.lastWorkspaceId",
+  /** Stripe 订单恢复凭据按后端和设备隔离，内容不含工作区或数据库密码。 */
+  PENDING_WORKSPACE_CHECKOUT: "justwork.backend.pendingCheckout.v1",
   UI_LOCALE: "justwork.ui.locale.v1",
   /** 最近使用过的工作区（仅本地，用于门页快捷选择） */
   BACKEND_WORKSPACE_RECENTS: "justwork.backend.workspaceRecents.v1",

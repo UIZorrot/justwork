@@ -7,6 +7,7 @@ import hashlib
 import json
 import time
 from datetime import datetime
+from threading import Lock
 from typing import Any
 
 from cryptography import exceptions as crypto_exceptions
@@ -28,12 +29,18 @@ TS_MAX_SKEW_SEC = 300
 NONCE_TTL_SEC = 600
 
 _seen_nonces: dict[str, float] = {}
+_seen_nonces_lock = Lock()
 
 
 def _prune_nonces(now: float) -> None:
-    for k, t in list(_seen_nonces.items()):
-        if now - t > NONCE_TTL_SEC:
-            del _seen_nonces[k]
+    """只清理插入顺序中已过期的前缀，避免签名轮询反复遍历整个缓存。"""
+    expired = []
+    for key, seen_at in _seen_nonces.items():
+        if now - seen_at <= NONCE_TTL_SEC:
+            break
+        expired.append(key)
+    for key in expired:
+        del _seen_nonces[key]
 
 
 def canonical_json(value: Any) -> str:
@@ -183,11 +190,13 @@ def verify_signed_write_body(
     if abs(now - ts_unix) > TS_MAX_SKEW_SEC:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="timestamp out of window")
 
-    nonce_key = f"{workspace_id}\n{nonce}"
-    _prune_nonces(now)
-    if nonce_key in _seen_nonces:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="duplicate nonce")
-    _seen_nonces[nonce_key] = now
+    # 设备分别拥有 nonce 命名空间。同进程并发请求不能同时消费一个签名。
+    nonce_key = f"{workspace_id}\n{actor_user_id}\n{nonce}"
+    with _seen_nonces_lock:
+        _prune_nonces(now)
+        if nonce_key in _seen_nonces:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="duplicate nonce")
+        _seen_nonces[nonce_key] = now
 
     sig_digest = hashlib.sha256(str(signature).encode("ascii")).hexdigest()
     return actor_user_id, True, sig_digest

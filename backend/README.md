@@ -7,9 +7,27 @@ This backend is the primary API surface for third-party Agents.
 - Browser extension, Bridge, CLI, and third-party Agents must never connect to the database directly.
 - All persistent workspace reads/writes go through the backend API.
 - Real database credentials stay server-side only.
-- Workspace passwords are not persisted. The backend may decrypt during a request lifecycle, then re-encrypt before saving.
+- V2 workspace passwords and content keys stay on authorized client devices. The backend stores authenticated ciphertext and the metadata needed for access control, synchronization and quotas.
+- Old workspaces use the legacy password protocol until the owner upgrades them. After publishing V2, old endpoints reject that workspace.
 - Optional API auth: set `JUSTWORK_BACKEND_TOKEN` and require `Authorization: Bearer <token>`.
 - Multi-instance WebSockets: set the same `JUSTWORK_COLLAB_TICKET_SECRET` on every backend instance (it falls back to `JUSTWORK_BACKEND_TOKEN`).
+- V2 multi-instance notifications use the same random `JUSTWORK_E2EE_WATCH_SECRET` on every instance. Single-process development uses an ephemeral random key.
+
+## V2 rollout and migration
+
+Deploy the backend with its schema updates before updating both workbenches. New free and paid workspaces use V2 automatically. Owners can grant device IDs in **Workspace info → Device access**. Existing workspaces open with their existing password and continue to use V1 for owners and collaborators.
+
+V1 migration is disabled by default. After verifying that the database and archive backups can be restored, an operator can set `JUSTWORK_ALLOW_LEGACY_MIGRATION=1` to let owners choose an upgrade on unlock. Owners can still open the V1 workspace without upgrading. An upgrade keeps the same workspace ID, decrypts the legacy snapshot locally, and uploads the records encrypted with a new key. Staging freezes V1 writes, and publishing switches the workspace to V2 in one database transaction. A failed upload leaves the source available for a retry or cancellation. Cancellation remains available when migration is disabled.
+
+The backend processes routing, billing and synchronization metadata. Hosted clients must use a trusted build because browser code handles the password and decrypted content. The extension performs the same cryptography from its packaged code.
+
+Build the workspace packages before running `test:e2e:encrypted`. The test covers the local web app, a real Chromium extension and the CLI. It captures browser HTTP and WebSocket payloads and checks an isolated persistence file for synthetic private values.
+
+## Member sign-in
+
+The updated workbench prompts for a member login code after checking the workspace password. Anyone with that password can select a member name and register. Store the generated 32-character code at creation. The database stores the sealed member identity and verification digests. The original creator's signed identity controls member removal and password rotation. Removing a member invalidates their login code and sessions. A new registration with the shared password receives a fresh member identity.
+
+Existing projects retain their document format. The creator's first enrollment activates server-side member sign-in for that workspace. Update the web workbench, extension, and Agent CLI before enrolling the creator. Password rotation leaves registered member identities and codes in place, requires the new workspace password, and invalidates previous session and real-time tickets. V2 rotation preserves encrypted attachments and invalidates share links from the old key generation.
 
 ## Environment file
 
@@ -164,7 +182,9 @@ network access to the customer database and permission to create/migrate the
 `workspaces` table. Treat this feature as outbound database access and apply an
 egress allowlist in production.
 
-## Current Agent Endpoints
+## Legacy Agent Endpoints
+
+V2 Agent clients use the local `justwork remote` commands described in `agent/SKILL.md`. The endpoints below serve only the legacy protocol.
 
 - `GET /v1/health`
 - `GET /v1/billing/paid-workspace/config`

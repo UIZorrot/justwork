@@ -9,6 +9,8 @@ import {
   shouldSignWriteRequest,
   signingTargetIdForPath,
 } from "./sign-write";
+import { createEncryptedEndpoints } from "./encrypted-client";
+import type { WorkspaceKeyEnvelope } from "@justwork/security";
 import type { WorkspaceDocContent } from "@/shared/storage-keys";
 
 export type BackendErrorBody = {
@@ -258,6 +260,8 @@ export type RelayJoinResponse = {
   workspace_id: string;
   ticket: string;
   expires_at: string;
+  /** 老后端没有此字段，客户端继续使用原图片中继协议。 */
+  archive_upload?: boolean;
 };
 
 export type CollaborativeJoinBody = {
@@ -294,6 +298,8 @@ export type SigningIdentity = {
 export type BackendClientOptions = {
   baseUrl: string;
   getToken?: () => string | undefined;
+  /** 与部署级 Authorization 分开，存放在当前工作台会话内存。 */
+  getMemberSession?: () => string | undefined;
   /** When set, mutating workspace writes include ECDSA P-256 signing envelope fields. */
   signingIdentity?: SigningIdentity;
 };
@@ -303,12 +309,17 @@ function normalizeBaseUrl(url: string): string {
 }
 
 async function parseJson(res: Response): Promise<unknown> {
+  if (res.headers.get("cf-mitigated") === "challenge") {
+    const ray = res.headers.get("cf-ray");
+    throw new BackendApiError(res.status, "cloudflare_challenge",
+      `Cloudflare challenged this API request${ray ? ` (CF-Ray: ${ray})` : ""}. The operator must allow machine API access; retrying a workspace password will not resolve this.`);
+  }
   const text = await res.text();
   if (!text) return null;
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    throw new BackendApiError(res.status, "invalid_json", text.slice(0, 200));
+    throw new BackendApiError(res.status, "invalid_json", `Expected JSON from the backend (HTTP ${res.status}).`);
   }
 }
 
@@ -330,25 +341,31 @@ export function createBackendClient(opts: BackendClientOptions) {
     };
     const t = opts.getToken?.();
     if (t) h.Authorization = `Bearer ${t}`;
+    const member = opts.getMemberSession?.();
+    if (member) h["X-JustWork-Member-Session"] = member;
     return h;
   };
 
-  const request = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
+  // V2 同时签名读取和写入。workspaceId 显式传入，以支持创建工作区时的固定路径。
+  const request = async <T>(method: string, path: string, body?: unknown, encryptedWorkspaceId?: string): Promise<T> => {
     let outgoing: unknown = body;
+    if (encryptedWorkspaceId && !opts.signingIdentity) {
+      throw new Error("encrypted workspace requires a local signing identity");
+    }
     if (
       opts.signingIdentity &&
       body &&
       typeof body === "object" &&
       !Array.isArray(body) &&
-      shouldSignWriteRequest(method, path)
+      (encryptedWorkspaceId || shouldSignWriteRequest(method, path))
     ) {
-      const ws = parseWorkspaceIdFromApiPath(path);
+      const ws = encryptedWorkspaceId ?? parseWorkspaceIdFromApiPath(path);
       if (ws) {
         outgoing = await attachWriteSigningEnvelope(opts.signingIdentity, {
           method,
           path,
           workspaceId: ws,
-          targetId: signingTargetIdForPath(path),
+          targetId: encryptedWorkspaceId ? "" : signingTargetIdForPath(path),
           body: body as Record<string, unknown>,
         });
       }
@@ -357,6 +374,8 @@ export function createBackendClient(opts: BackendClientOptions) {
       method,
       headers: headers(),
       body: outgoing === undefined ? undefined : JSON.stringify(outgoing),
+      ...(encryptedWorkspaceId || opts.getMemberSession?.() || path.startsWith("/v1/member-auth/")
+        ? { cache: "no-store", redirect: "error" } as const : {}),
     });
     const data = await parseJson(res);
     if (!res.ok) {
@@ -373,6 +392,7 @@ export function createBackendClient(opts: BackendClientOptions) {
       method,
       headers: headers(),
       body: body === undefined ? undefined : JSON.stringify(body),
+      ...(opts.getMemberSession?.() ? { cache: "no-store", redirect: "error" } as const : {}),
     });
     if (!res.ok) {
       const data = await parseJson(res);
@@ -386,6 +406,30 @@ export function createBackendClient(opts: BackendClientOptions) {
 
   return {
     baseUrl: base,
+    encrypted: createEncryptedEndpoints((workspaceId, path, body) => request("POST", path, body, workspaceId)),
+    /** 成员引导只返回协议版本和允许公开获取的密钥包。 */
+    memberAuthInfo(workspaceId: string): Promise<{ version: 1 | 2; active: boolean; owner_id: string; envelope?: WorkspaceKeyEnvelope }> {
+      return request("GET", `/v1/member-auth/${encodeURIComponent(workspaceId)}`);
+    },
+    checkMemberWorkspacePassword(workspaceId: string, password: string): Promise<{ ok: true }> {
+      return request("POST", `/v1/member-auth/${encodeURIComponent(workspaceId)}/check-password`, { password });
+    },
+    registerMember(workspaceId: string, body: {
+      login_proof: string; identity_box: string; password?: string; join_proof?: string;
+    }): Promise<{ member_id: string; session: string }> {
+      return request("POST", `/v1/member-auth/${encodeURIComponent(workspaceId)}/register`, body, workspaceId);
+    },
+    loginMember(workspaceId: string, body: { login_proof: string; password?: string; join_proof?: string }): Promise<{
+      member_id: string; identity_box: string; session: string;
+    }> {
+      return request("POST", `/v1/member-auth/${encodeURIComponent(workspaceId)}/login`, body);
+    },
+    listRegisteredMemberIds(workspaceId: string): Promise<{ member_ids: string[] }> {
+      return request("GET", `/v1/member-auth/${encodeURIComponent(workspaceId)}/members`);
+    },
+    deleteRegisteredMember(workspaceId: string, memberId: string): Promise<{ reassigned_to: string }> {
+      return request("DELETE", `/v1/member-auth/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(memberId)}`);
+    },
 
     health(): Promise<{ ok: boolean; mode?: string }> {
       return request("GET", "/v1/health");

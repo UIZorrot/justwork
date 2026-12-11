@@ -28,6 +28,8 @@ id_rsa.pub
 scripts/*
 !scripts/workbench-backend-e2e.mjs
 !scripts/workbench-web-e2e.mjs
+!scripts/workbench-encrypted-e2e.mjs
+!scripts/workbench-member-flow.mjs
 !scripts/run-node-tests.mjs
 !scripts/sanitize-chrome-store-dist.mjs
 
@@ -41,6 +43,8 @@ _temp/
 backend/tests/
 !backend/tests/
 backend/tests/*
+!backend/tests/test_encrypted_workspaces.py
+!backend/tests/test_paid_workspace_billing.py
 !backend/tests/test_collab_safety.py
 !backend/tests/test_sync_integrity.py
 !backend/tests/test_backend_sync_mutations.py
@@ -74,5 +78,9 @@ Desktop.ini
 .publish/
 .*
 !.env.release
+!.publish/
+.publish/*
+!.publish/package-extension.ps1
+!.publish/validate-chrome-store-zip.py
 justwork-chrome-store-v*.zip
 !website/public/downloads/justwork-chrome-store-v*.zip

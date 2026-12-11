@@ -98,7 +98,7 @@
                   <strong data-i18n="gate.plan.paidTitle">Paid workspace</strong>
                   <span id="workspace-plan-paid-price" class="workspace-plan-price">Stripe Checkout</span>
                 </span>
-                <span data-i18n="gate.plan.paidDesc">4× storage · 1000 history records · unlimited workspaces · optional custom database</span>
+                <span data-i18n="gate.plan.paidDesc">Bring your own PostgreSQL · 4× storage · 1,000 history records · unlimited workspaces</span>
               </span>
             </label>
           </div>
@@ -118,6 +118,10 @@
             <p id="paid-workspace-database-hint" class="gate-check-hint" data-i18n="gate.plan.databaseHint">
               Optional. Leave blank to use JustWork storage; if provided, it is sent only after payment and encrypted by the backend routing key.
             </p>
+            <!-- 恢复时复用原付款链接，避免重新发起一笔支付。 -->
+            <a id="pending-workspace-checkout-link" class="gate-secondary-btn" target="_blank" rel="noopener noreferrer" hidden data-i18n="gate.plan.resumeStripe">
+              Open original Stripe checkout
+            </a>
           </div>
           <input
             id="setup-password-input"
@@ -127,13 +131,6 @@
             data-i18n-placeholder="gate.setup.passwordPlaceholder"
             placeholder="Workspace password"
           />
-          <label class="gate-check-row">
-            <input id="setup-remember-password-input" type="checkbox" />
-            <span data-i18n="gate.rememberPassword">Remember password on this device</span>
-          </label>
-          <p class="gate-check-hint" data-i18n="gate.rememberPasswordHint">
-            Stored locally in this browser only. The backend never stores the workspace password.
-          </p>
           <button id="setup-workspace-btn" class="gate-primary-btn" type="button" data-i18n-aria-label="gate.setup.button" aria-label="Create and unlock">
             <span class="gate-btn-label" data-i18n="gate.setup.button">Create and unlock</span>
             <span class="gate-btn-spinner" aria-hidden="true"></span>
@@ -165,13 +162,6 @@
             data-i18n-placeholder="gate.unlock.passwordPlaceholder"
             placeholder="Workspace password"
           />
-          <label class="gate-check-row">
-            <input id="unlock-remember-password-input" type="checkbox" />
-            <span data-i18n="gate.rememberPassword">Remember password on this device</span>
-          </label>
-          <p class="gate-check-hint" data-i18n="gate.rememberPasswordHint">
-            Stored locally in this browser only. The backend never stores the workspace password.
-          </p>
           <button id="unlock-workspace-btn" class="gate-primary-btn" type="button">
             <span class="gate-btn-label" data-i18n="gate.unlock.button">Unlock</span>
             <span class="gate-btn-spinner" aria-hidden="true"></span>
@@ -179,8 +169,39 @@
           <button id="create-workspace-btn" class="gate-secondary-btn" type="button" data-i18n="gate.unlock.createWorkspace">
             Create a new workspace
           </button>
+          <!-- 用户进入创建页后再查看方案和金额，入口只说明使用自有数据库。 -->
+          <button id="create-paid-workspace-btn" class="gate-secondary-btn" type="button" data-i18n="gate.unlock.createPaidWorkspace">
+            Create a workspace with your database
+          </button>
+          <button id="resume-paid-workspace-btn" class="gate-secondary-btn" type="button" hidden data-i18n="gate.plan.resume">
+            Resume paid workspace setup
+          </button>
         </div>
 
+        <!-- 设备授权和本机身份恢复属于备用入口，沿用工作台的单列登录布局。 -->
+        <details id="gate-sign-in-options" class="gate-sign-in-options">
+          <summary data-i18n="gate.moreSignInOptions">More sign-in options</summary>
+          <div class="gate-sign-in-options-body">
+            <label class="gate-check-row">
+              <input id="gate-use-other-member" type="checkbox" />
+              <span data-i18n="member.useOther">Use another member identity</span>
+            </label>
+            <div>
+              <p class="workspace-info-desc" data-i18n="encryption.joinHint">If the owner uses device approval, share this device ID with them.</p>
+              <div class="workspace-info-row">
+                <code id="gate-encrypted-device-id" class="workspace-info-code"></code>
+                <button id="gate-copy-encrypted-device-id" type="button" class="ghost-btn workspace-info-inline-btn" data-i18n="encryption.copyDeviceId">Copy device ID</button>
+              </div>
+            </div>
+            <div>
+              <p class="workspace-info-desc" data-i18n="identity.hint">Back up your identity before reinstalling. Restore it before joining a workspace to keep the same member ID.</p>
+              <div class="workspace-action-row">
+                <button type="button" class="ghost-btn" data-identity-backup data-i18n="identity.backup">Back up identity</button>
+                <button type="button" class="ghost-btn" data-identity-restore data-i18n="identity.restore">Restore identity</button>
+              </div>
+            </div>
+          </div>
+        </details>
         <div id="gate-recent-section" class="gate-recent-section">
           <div class="gate-recent-title" data-i18n="gate.recent.title">Recent workspaces</div>
           <div id="gate-recent-body" class="gate-recent-body">
@@ -352,6 +373,9 @@
               Save workspace name
             </button>
             <p id="workspace-info-workspace-name-status" class="workspace-info-status" role="status"></p>
+            <p id="workspace-info-legacy-encryption" class="workspace-info-desc" data-i18n="encryption.legacyMode" hidden>
+              This workspace uses legacy encryption. The server decrypts its contents during sync.
+            </p>
           </section>
           <section class="workspace-info-section">
             <h3 class="workspace-info-heading" data-i18n="drawer.profile.personalHeading">Personal info</h3>
@@ -380,6 +404,23 @@
               Save nickname
             </button>
             <p id="workspace-info-profile-status" class="workspace-info-status" role="status"></p>
+            <p class="workspace-info-desc" data-i18n="identity.hint">Back up your identity before reinstalling. Restore it before joining a workspace to keep the same member ID.</p>
+            <button type="button" class="ghost-btn workspace-info-save-btn" data-identity-backup data-i18n="identity.backup">Back up identity</button>
+          </section>
+          <section id="workspace-info-members-section" class="workspace-info-section" hidden>
+            <h3 class="workspace-info-heading" data-i18n="member.manage">Manage members</h3>
+            <ul id="workspace-info-members-list" class="workspace-member-list"></ul>
+            <p id="workspace-info-members-status" class="workspace-info-status" role="status"></p>
+          </section>
+          <section id="workspace-info-access-section" class="workspace-info-section" hidden>
+            <h3 class="workspace-info-heading" data-i18n="encryption.deviceAccess">Device access</h3>
+            <label for="workspace-info-access-device-id" class="workspace-info-subheading workspace-field-label" data-i18n="encryption.deviceId">Device ID</label>
+            <input id="workspace-info-access-device-id" class="gate-input workspace-info-input" type="text" maxlength="48" autocomplete="off" spellcheck="false" />
+            <div class="workspace-action-row">
+              <button id="workspace-info-grant-device" type="button" class="ghost-btn" data-i18n="encryption.grant">Grant access</button>
+              <button id="workspace-info-revoke-device" type="button" class="ghost-btn workspace-info-danger-btn" data-i18n="encryption.revoke">Revoke access</button>
+            </div>
+            <p id="workspace-info-access-status" class="workspace-info-status" role="status"></p>
           </section>
           <section id="workspace-info-password-section" class="workspace-info-section" hidden>
             <h3 class="workspace-info-heading" data-i18n="drawer.profile.securityHeading">Workspace security</h3>
@@ -619,6 +660,66 @@
       </section>
     </div>
 
+    <!-- 原生对话框负责焦点和键盘操作，外观共用工作台的昵称弹窗。 -->
+    <dialog id="member-chooser-dialog" class="workspace-dialog" aria-labelledby="member-chooser-title">
+      <form method="dialog">
+        <h2 id="member-chooser-title" data-i18n="member.choose">Choose a member identity</h2>
+        <div id="member-chooser-options" class="workspace-member-choices"></div>
+        <div class="workspace-action-row workspace-dialog-actions">
+          <button type="submit" value="other" class="workspace-dialog-link" data-i18n="member.useOther">Use another member identity</button>
+          <button type="submit" value="cancel" class="ghost-btn" data-i18n="member.cancel">Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="member-login-dialog" class="workspace-dialog" aria-labelledby="member-login-title">
+      <form>
+        <h2 id="member-login-title" data-i18n="member.title">Workspace member</h2>
+        <label class="workspace-dialog-field"><span data-i18n="member.code">Member login code</span>
+          <input id="member-login-code" class="gate-input" type="password" autocomplete="off" maxlength="32" required />
+        </label>
+        <label class="workspace-dialog-field" hidden><span data-i18n="member.name">Member name</span>
+          <input id="member-login-name" class="gate-input" autocomplete="nickname" maxlength="120" required disabled />
+        </label>
+        <p id="member-login-status" class="workspace-dialog-status" role="status"></p>
+        <div class="workspace-action-row workspace-dialog-actions">
+          <button id="member-login-toggle" type="button" class="workspace-dialog-link"></button>
+          <div class="workspace-action-row">
+            <button id="member-login-cancel" type="button" class="ghost-btn" data-i18n="member.cancel">Cancel</button>
+            <button id="member-login-submit" type="submit" class="gate-primary-btn"></button>
+          </div>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="member-code-dialog" class="workspace-dialog" aria-labelledby="member-code-title" aria-describedby="member-code-description">
+      <form method="dialog">
+        <h2 id="member-code-title" data-i18n="member.saveTitle">Save your member login code</h2>
+        <p id="member-code-description" data-i18n="member.saveDescription">You will need this 32-character code the next time you log in. If you lose it, register a new identity.</p>
+        <input id="member-issued-code" class="gate-input workspace-dialog-code" type="text" readonly spellcheck="false" aria-label="Member login code" data-i18n-aria-label="member.code" />
+        <div class="workspace-action-row workspace-dialog-actions">
+          <button id="member-copy-issued-code" type="button" class="ghost-btn" data-i18n="member.copyCode">Copy code</button>
+          <button type="submit" class="gate-primary-btn" data-i18n="member.saved">I saved the code</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="legacy-encryption-dialog" class="workspace-dialog" aria-labelledby="legacy-encryption-title" aria-describedby="legacy-encryption-description">
+      <form method="dialog">
+        <h2 id="legacy-encryption-title" data-i18n="encryption.migrateHeading">Upgrade workspace encryption</h2>
+        <p id="legacy-encryption-description" data-i18n="encryption.migrateDescription">Choose a new password. This device will encrypt your documents, history and attachments before publishing the upgrade.</p>
+        <label class="workspace-dialog-field">
+          <span data-i18n="drawer.profile.newPasswordPlaceholder">New workspace password</span>
+          <input id="legacy-encryption-password" class="gate-input" type="password" autocomplete="new-password" required />
+        </label>
+        <label class="workspace-dialog-field">
+          <span data-i18n="encryption.confirm">Confirm new password</span>
+          <input id="legacy-encryption-confirm" class="gate-input" type="password" autocomplete="new-password" required />
+        </label>
+        <p id="legacy-encryption-error" class="workspace-dialog-status" role="status"></p>
+        <div class="workspace-action-row workspace-dialog-actions">
+          <button id="legacy-encryption-cancel" type="button" class="ghost-btn" data-i18n="encryption.cancel" autofocus>Open existing workspace</button>
+          <button type="submit" class="gate-primary-btn" value="migrate" data-i18n="encryption.migrate">Upgrade</button>
+        </div>
+      </form>
+    </dialog>
     <div id="workspace-nickname-prompt-root" class="workspace-nickname-prompt-root" aria-hidden="true">
       <div id="workspace-nickname-prompt-backdrop" class="workspace-nickname-prompt-backdrop"></div>
       <aside

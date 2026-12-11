@@ -92,10 +92,10 @@ class ImageRelayHub:
             (configured_secret or secrets.token_urlsafe(48)).encode("utf-8")
         ).digest()
 
-    async def issue_ticket(self, workspace_id: str) -> tuple[str, str]:
+    async def issue_ticket(self, workspace_id: str, session_hash: str | None = None) -> tuple[str, str]:
         expires_at = time.time() + self._ticket_ttl_seconds
         claims = json.dumps(
-            {"workspaceId": workspace_id, "expiresAt": expires_at},
+            {"workspaceId": workspace_id, "expiresAt": expires_at, "memberSession": session_hash},
             separators=(",", ":"),
         ).encode("utf-8")
         nonce = secrets.token_bytes(12)
@@ -105,19 +105,22 @@ class ImageRelayHub:
         ticket = base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii").rstrip("=")
         return ticket, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires_at))
 
-    async def validate_ticket(self, workspace_id: str, ticket: str) -> bool:
+    async def validate_ticket(self, workspace_id: str, ticket: str) -> str | None:
+        """返回有效票据绑定的会话摘要，旧无成员票据返回空字符串。"""
         try:
             padded = ticket + ("=" * ((4 - len(ticket) % 4) % 4))
             packed = base64.urlsafe_b64decode(padded.encode("ascii"))
             claims = json.loads(AESGCM(self._ticket_key_bytes).decrypt(
                 packed[:12], packed[12:], b"justwork-relay-ticket-v1"
             ))
-            return (
+            if (
                 claims.get("workspaceId") == workspace_id
                 and float(claims.get("expiresAt", 0)) >= time.time()
-            )
+            ):
+                return claims.get("memberSession") or ""
+            return None
         except Exception:  # noqa: BLE001 - invalid tickets are authentication failures
-            return False
+            return None
 
     async def register(self, workspace_id: str, websocket: WebSocket) -> None:
         async with self._lock:

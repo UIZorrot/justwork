@@ -10,7 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from fastapi.testclient import TestClient
-from y_py import YDoc, apply_update
+from y_py import YDoc, apply_update, encode_state_as_update, encode_state_vector
 from app import main
 from app.workspace_runtime import normalize_workspace_state
 from app.db_gateway import DatabaseGateway
@@ -64,6 +64,37 @@ class SyncIntegrityTests(unittest.TestCase):
         self.create(title="Unrelated write")
         loaded = self.client.post(self.url(page), json=self.password)
         self.assertEqual(loaded.json()["item"]["markdown"], markdown)
+
+    def test_agent_reads_acknowledged_room_before_rest_save(self):
+        """复现编辑器已经提交协作增量、正文存档仍是旧版本的窗口。"""
+        page = self.create()
+        original = "# Old heading\n\n"
+        saved = self.client.put(self.url(page), json={
+            **self.password, "expected_revision": page["revision"], "markdown": original,
+        }).json()["item"]
+        room = self.room(page)
+        replica = YDoc()
+        apply_update(replica, base64.b64decode(room["snapshot_base64"]))
+        before = encode_state_vector(replica)
+        latest = original + "# Live heading\n\n\n"
+        with replica.begin_transaction() as txn:
+            replica.get_text("markdown").insert(txn, len(original), latest[len(original):])
+        store = main.get_collaborative_update_store()
+        key = main.cached_workspace_collaboration_key(self.workspace, self.password["password"])
+        self.assertTrue(store.append_update(
+            self.workspace, page["id"], encode_state_as_update(replica, before),
+            expected_epoch=room["room_epoch"], encryption_key=key, update_id="agent-live-synthetic",
+        ))
+        loaded = self.client.post(self.url(page), json=self.password)
+        self.assertEqual(loaded.status_code, 200, loaded.text)
+        self.assertEqual(loaded.json()["item"]["markdown"], latest)
+        self.assertEqual(loaded.json()["item"]["revision"], saved["revision"])
+        preview = self.client.post(self.url(page) + "/patch", json={
+            **self.password, "expected_revision": saved["revision"],
+            "find": "Live heading", "replace": "Checked heading", "dry_run": True,
+        })
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertIn("Checked heading", preview.json()["preview_markdown"])
 
     def test_normalization_is_lossless_and_idempotent(self):
         doc = {"id": "p", "kind": "page", "title": "Notes", "markdown": "# Notes\n\nThis is your document hub\nreal content", "revision": 2}

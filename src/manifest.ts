@@ -6,7 +6,9 @@ export default defineManifest({
   manifest_version: 3,
   name: "JustWork",
   short_name: "JustWork",
-  version: "0.1.2",
+  // Chrome 使用完整版本号比较升级，商店界面显示发布名称。
+  version: "0.14.1",
+  version_name: "0.14",
   description: "An Agent-native collaborative workspace for teams, built end to end for usability, openness, and powerful human–Agent workflows.",
   icons: {
     "16": "justwork_logo.png",
@@ -33,8 +35,8 @@ export default defineManifest({
   },
   permissions: ["storage"],
   host_permissions: isChromeStoreRelease
-    ? ["https://api.tool.justwork.txzy.net/*"]
-    : ["https://api.tool.justwork.txzy.net/*", "http://127.0.0.1/*", "http://localhost/*"],
+    ? ["https://justworkapi.txzy.net/*"]
+    : ["https://justworkapi.txzy.net/*", "http://127.0.0.1/*", "http://localhost/*"],
   web_accessible_resources: [
     {
       resources: ["vendor/vditor/**/*", "agent/SKILL.md"],

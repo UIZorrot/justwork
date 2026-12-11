@@ -228,6 +228,7 @@ async function main() {
 
     step("open workbench");
     await page.goto(`${staticServer.baseUrl}/src/pages/workbench/index.html?backendUrl=${encodeURIComponent(backendUrl)}`);
+    await page.click("#create-workspace-btn");
     await page.waitForSelector("#workspace-setup-panel:not([hidden])");
     await page.waitForFunction(() => {
       const status = document.querySelector("#backend-health-status");

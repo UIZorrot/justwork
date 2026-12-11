@@ -18,12 +18,12 @@ test("page edits in collaborative mode still require local dirty state and backe
   assert.equal(collaborative.scheduleSave, true);
 });
 
-test("editor initialization callbacks do not create a document save", async () => {
+test("actual edits to blank lines are persisted but equal Markdown is ignored", async () => {
   const mod = await loadTranspiledModule("src/features/collaboration/page-edit-persistence.ts");
 
   assert.equal(mod.isMeaningfulPageEdit("", ""), false);
-  assert.equal(mod.isMeaningfulPageEdit("", "\n"), false);
-  assert.equal(mod.isMeaningfulPageEdit("\n", "  \n"), false);
+  assert.equal(mod.isMeaningfulPageEdit("", "\n"), true);
+  assert.equal(mod.isMeaningfulPageEdit("\n", "  \n"), true);
   assert.equal(mod.isMeaningfulPageEdit("same", "same"), false);
   assert.equal(mod.isMeaningfulPageEdit("before", "after"), true);
 });

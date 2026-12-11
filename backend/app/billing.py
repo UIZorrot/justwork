@@ -7,6 +7,7 @@ import os
 import time
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 
@@ -64,12 +65,18 @@ class StripeBillingService:
         headers = {"Authorization": f"Bearer {self._secret_key}"}
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
+        # Stripe 接收 URL 编码表单。httpx 会把二元组列表当作原始字节流，
+        # 因此在发送前显式编码，保留嵌套字段名及可能出现的重复键。
+        content = None
+        if data is not None:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            content = urlencode(data).encode("ascii")
         try:
             response = httpx.request(
                 method,
                 f"{self._api_base}{path}",
                 headers=headers,
-                data=data,
+                content=content,
                 timeout=15.0,
             )
         except httpx.HTTPError as exc:

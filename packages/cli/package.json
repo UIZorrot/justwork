@@ -13,7 +13,10 @@
   "dependencies": {
     "@justwork/agent-protocol": "0.0.1",
     "@justwork/bridge": "0.0.1",
-    "commander": "^12.1.0"
+    "@justwork/security": "0.0.1",
+    "@justwork/workspace-runtime": "0.0.1",
+    "commander": "^12.1.0",
+    "yjs": "^13.6.30"
   },
   "devDependencies": {
     "@types/node": "^22.15.3",

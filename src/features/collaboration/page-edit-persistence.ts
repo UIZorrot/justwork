@@ -18,7 +18,7 @@ export function planPageEditPersistence(
 }
 
 export function isMeaningfulPageEdit(previousMarkdown: string, nextMarkdown: string): boolean {
-  if (previousMarkdown.trim().length === 0 && nextMarkdown.trim().length === 0) return false;
+  // 输入阶段已经过滤程序渲染；纯空行也可能是用户编辑，例如空白页按 Enter。
   return previousMarkdown !== nextMarkdown;
 }
 

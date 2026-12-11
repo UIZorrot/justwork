@@ -5,6 +5,7 @@ import { Command } from "commander";
 import { startBridgeServer } from "@justwork/bridge";
 import { getAgentCatalogJson } from "@justwork/agent-protocol";
 import { authHeaders, bridgeBaseUrl } from "./env.js";
+import { registerEncryptedRemoteCommands } from "./remote.js";
 
 const docPath = "/v1/document";
 const invokePath = "/v1/agent/invoke";
@@ -39,6 +40,7 @@ async function httpJson(method: string, pathSuffix: string, body?: unknown): Pro
 
 const program = new Command();
 program.name("justwork").description("JustWork 文档 / Agent CLI").showHelpAfterError();
+registerEncryptedRemoteCommands(program);
 
 const bridge = program.command("bridge").description("本机 HTTP Bridge");
 bridge

@@ -101,8 +101,8 @@ button { font: inherit; }
 .button.small { min-height: 38px; padding: 8px 13px; font-size: 13px; }
 .eyebrow { margin: 0 0 22px; font-size: 12px; font-weight: 720; text-transform: uppercase; letter-spacing: .14em; }
 .eyebrow::before { content: ""; display: inline-block; width: 28px; border-top: 1px solid; margin: 0 10px 3px 0; }
-.hero { min-height: 735px; display: grid; grid-template-columns: minmax(0, 1fr); border-bottom: 1px solid var(--line); }
-.hero-copy { max-width: 1040px; padding: 112px 72px 86px 0; display: flex; flex-direction: column; justify-content: center; }
+.hero { min-height: 735px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(288px, 330px); gap: clamp(30px, 5vw, 74px); border-bottom: 1px solid var(--line); }
+.hero-copy { max-width: 1040px; padding: 112px 0 86px; display: flex; flex-direction: column; justify-content: center; }
 .hero h1 {
   max-width: 850px;
   margin: 0;
@@ -116,6 +116,12 @@ button { font: inherit; }
 .hero-lede { max-width: 690px; margin: 34px 0 0; font-size: clamp(17px, 1.5vw, 21px); color: #41413d; }
 .hero-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 36px; }
 .hero-note { margin: 17px 0 0; font-size: 12px; color: var(--muted); }
+/* 桌面将自有数据库入口放在主文案旁，窄屏在主操作区提供同一入口。 */
+.hero-actions > .hero-paid-mobile { display: none; }
+.hero-paid { align-self: center; padding: 29px; background: var(--surface); border: 1px solid var(--ink); scroll-margin-top: 88px; }
+.hero-paid h2 { margin: 0; font-size: 24px; line-height: 1.2; letter-spacing: -.025em; }
+.hero-paid-description { margin: 11px 0 20px; color: var(--muted); font-size: 14px; }
+.hero-paid .button { width: 100%; }
 .proof-strip { display: grid; grid-template-columns: repeat(4, 1fr); border-bottom: 1px solid var(--line); }
 .proof { min-height: 150px; padding: 29px; border-right: 1px solid var(--line); }
 .proof:last-child { border-right: 0; }
@@ -201,8 +207,11 @@ button { font: inherit; }
   .site-nav[data-open] { display: flex; }
   .site-nav > a { padding: 13px 4px; border-bottom: 1px solid var(--line); }
   .site-nav > .mobile-nav-only { display: block; }
-  .hero { min-height: 0; }
-  .hero-copy { padding: 84px 0 66px; }
+  .hero { min-height: 0; grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .hero-copy { padding: 84px 0 32px; }
+  .hero-actions > .hero-paid-mobile { display: inline-flex; }
+  .hero-actions > .hero-download { display: none; }
+  .hero-paid { max-width: 450px; margin-bottom: 35px; }
   .proof-strip { grid-template-columns: repeat(2, 1fr); }
   .proof:nth-child(2) { border-right: 0; }
   .proof:nth-child(-n+2) { border-bottom: 1px solid var(--line); }

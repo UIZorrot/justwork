@@ -84,6 +84,7 @@ export function createBackendWorkspaceSession(opts: BackendWorkspaceSessionOptio
   const client = createBackendClient({
     baseUrl: opts.baseUrl,
     getToken: opts.getToken,
+    getMemberSession: opts.getMemberSession,
     signingIdentity: opts.signingIdentity,
   });
   let currentPassword = opts.password;

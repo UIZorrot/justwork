@@ -10,8 +10,8 @@ test("workspace sidebar includes a Connect Agent modal with copy and download co
   const html = await readFile(workbenchHtmlPath, "utf8");
 
   for (const required of [
-    'id="setup-remember-password-input"',
-    'id="unlock-remember-password-input"',
+    'id="gate-encrypted-device-id"',
+    'id="workspace-info-grant-device"',
     'id="connect-agent-btn"',
     'id="connect-agent-dialog-root"',
     'id="connect-agent-dialog"',
@@ -32,40 +32,39 @@ test("Connect Agent appears before New document in the sidebar create section", 
   assert.ok(connectIndex < newFileIndex);
 });
 
-test("Connect Agent prompt only includes the real password when the user remembered it locally", async () => {
+test("Connect Agent prompt includes the workspace ID and local CLI commands without a password", async () => {
   const workbench = await readFile(workbenchTsPath, "utf8");
 
-  assert.match(workbench, /function buildConnectAgentPrompt\(/);
-  assert.match(workbench, /rememberPassword \? password : "<replace with workspace password>"/);
-  assert.match(workbench, /Workspace ID: \$\{workspaceId\}/);
-  assert.match(workbench, /Workspace password: \$\{passwordValue\}/);
-  assert.match(workbench, /Replace the placeholder before sending this setup text/);
+  const prompt = workbench.slice(workbench.indexOf("function buildConnectAgentPrompt("), workbench.indexOf("function displayDocIcon("));
+  assert.match(prompt, /function buildConnectAgentPrompt\(workspaceId: string\)/);
+  assert.match(prompt, /Workspace ID: \$\{workspaceId\}/);
+  assert.match(prompt, /justwork remote device/);
+  assert.match(prompt, /local CLI prompt/);
+  assert.doesNotMatch(prompt, /\$\{\w*password\w*\}|\/v1\/workspaces|passwordValue/i);
   assert.match(workbench, /new URL\("\/agent\/SKILL\.md", JUSTWORK_BACKEND_URL\)/);
   assert.match(workbench, /getRuntimeUrl\("agent\/SKILL\.md"\)/);
   assert.match(workbench, /connectAgentCopyBtn\.addEventListener\("click",/);
 });
 
-test("Connect Agent prompt includes inline read-only API fallback when URL discovery fails", async () => {
+test("Connect Agent points to a local read-only command and preserves challenge diagnostics", async () => {
   const workbench = await readFile(workbenchTsPath, "utf8");
 
-  assert.match(workbench, /Inline read-only fallback/);
-  assert.match(workbench, /If the Skill URL or OpenAPI URL cannot be fetched/);
-  assert.match(workbench, /POST \$\{backendUrl\}\/v1\/workspaces\/\$\{workspaceId\}\/tree/);
-  assert.match(workbench, /POST \$\{backendUrl\}\/v1\/workspaces\/\$\{workspaceId\}\/items\/\{item_id\}/);
-  assert.match(workbench, /Do not ask the user to paste SKILL\.md or openapi\.json before trying this read-only request/);
+  assert.match(workbench, /justwork remote --backend \$\{backendUrl\} tree \$\{workspaceId\}/);
+  assert.match(workbench, /cf-mitigated: challenge/);
+  assert.match(workbench, /CF-Ray/);
 });
 
-test("remembered workspace passwords are stored locally and wired into unlock", async () => {
+test("the workbench keeps V2 passwords local and removes previously saved passwords for V2", async () => {
   const storageKeys = await readFile(path.resolve("src/shared/storage-keys.ts"), "utf8");
   const workbench = await readFile(workbenchTsPath, "utf8");
 
   assert.match(storageKeys, /BACKEND_WORKSPACE_PASSWORDS/);
-  assert.match(workbench, /getRememberedWorkspacePassword/);
-  assert.match(workbench, /setRememberedWorkspacePassword/);
-  assert.match(workbench, /removeRememberedWorkspacePassword/);
-  assert.match(workbench, /unlockRememberPasswordInput\.checked/);
-  assert.match(workbench, /mountWithPassword\(wsId, password, undefined, undefined, unlockRememberPasswordInput\.checked\)/);
-  assert.match(workbench, /buildConnectAgentPrompt\(workspaceId, workspacePassword, rememberWorkspacePassword\)/);
+  assert.doesNotMatch(workbench, /getRememberedWorkspacePassword|setRememberedWorkspacePassword|unlockRememberPasswordInput/);
+  assert.match(workbench, /if \(openedRecords\) await removeRememberedWorkspacePassword\(workspaceId\)/);
+  assert.match(workbench, /openEncryptedRecordSession\(backendClient\.encrypted, wsId, password/);
+  // 只在确认是旧协议后才传入旧口令，V2 工作台收到的只有已解锁记录。
+  assert.match(workbench, /mountUnlockedWorkspace\(records \? \{ records \} : \{ workspaceId: wsId, legacyPassword: password \}\)/);
+  assert.match(workbench, /buildConnectAgentPrompt\(workspaceId\)/);
 });
 
 test("backend Skill URL link is warmed before opening to avoid first-click connection errors", async () => {

@@ -1,6 +1,10 @@
 /** JustWork online workbench: all durable document operations go through the fixed Backend API. */
 
 import { loadOrCreateLocalIdentity } from "@justwork/workspace-runtime";
+import { decodeWorkspaceCipherBytes, encodeWorkspaceCipherBytes, generateIdentity, memberCodeKeys, newMemberCode, sha256HexOfUtf8, unlockWorkspaceCipher, type WorkspaceCipher } from "@justwork/security";
+import { setupIdentityRecovery } from "@/features/workspace/identity-recovery";
+import { chooseRememberedMember, packMemberIdentity, promptWorkspaceMember, showIssuedMemberCode, unpackMemberIdentity } from "@/features/workspace/member-login";
+import { createRememberedMemberStore } from "@/features/workspace/member-device-storage";
 import DiffMatchPatch from "diff-match-patch";
 import { mergeUpdates } from "yjs";
 import {
@@ -8,7 +12,6 @@ import {
   createBackendClient,
   type BackendWorkspaceItemKind,
   type WorkspaceRevisionEvent,
-  type WorkspaceTreeItem,
 } from "@/features/backend/client";
 import { warmBackendLink } from "@/features/backend/link-open";
 import { createWysiwygEditor } from "@/features/editor/vditor/create-editor";
@@ -16,14 +19,21 @@ import { shouldResyncEditorMarkdown } from "@/features/editor/editor-resync-poli
 import type { DocEditor } from "@/features/editor/types";
 import { createMentionPicker } from "@/features/mentions/mention-picker";
 import { encodeMentionToken } from "@/features/mentions/mention-token";
-import { createCollaborativeTransport } from "@/features/collaboration/collab-transport";
+import { createCollaborativeTransport, type CollaborativeTransport } from "@/features/collaboration/collab-transport";
+import * as legacySnapshots from "@/features/collaboration/collab-storage";
 import { normalizeLegacyWelcomeDoc } from "@/features/docs/repo";
 import {
   buildDocsStateFromTree,
   createBackendWorkspaceSession,
   ROOT_FOLDER_ID,
-  type BackendWorkspaceSession,
 } from "@/features/workspace/backend-runtime";
+import { createEncryptedBackendWorkspaceSession } from "@/features/workspace/encrypted-backend-runtime";
+import { initialEncryptedDocumentRecords } from "@/features/workspace/encrypted-documents";
+import { createEncryptedWorkspaceStorage } from "@/features/workspace/encrypted-local-storage";
+import { createEncryptedRecordSession, openEncryptedRecordSession, type EncryptedRecordSession } from "@/features/workspace/encrypted-record-session";
+import { migrateLegacyWorkspace, readLegacyMigrationSource, rotateEncryptedWorkspace } from "@/features/workspace/encrypted-transfer";
+import { createEncryptedDocumentShare } from "@/features/workspace/encrypted-share";
+import { migrateLegacyLocalWorkspaceData } from "@/features/workspace/encrypted-local-migration";
 import {
   applyOptimisticRestoreState,
   applyOptimisticTrashState,
@@ -66,9 +76,7 @@ import { runHistoryRevertWithRetry } from "@/features/workspace/history-revert";
 import { createChromeRuntimeStorage } from "@/features/workspace/local-runtime";
 import {
   loadWorkspaceJoinedMembers,
-  loadWorkspaceJoinedMembersFromApi,
   mergeWorkspacePeople,
-  replaceWorkspaceJoinedMembers,
   upsertWorkspaceJoinedMembers,
   type WorkspaceJoinedMember,
   type WorkspacePeopleEntry,
@@ -120,13 +128,6 @@ import {
 import { mergeSyncValue, syncValuesEqual } from "@/features/workspace/three-way-merge";
 import { compareDocumentOrder, orderKeyForInsertion, orderRankForInsertion } from "@/features/workspace/document-order";
 import { createTableView, type TableViewHandle } from "@/features/workspace/table-view";
-import {
-  loadCollaborativeSnapshot,
-  loadCollaborativeSnapshotEpoch,
-  removeCollaborativeSnapshot,
-  saveCollaborativeSnapshot,
-  saveCollaborativeSnapshotEpoch,
-} from "@/features/collaboration/collab-storage";
 import { overlayDirtyCollaborativeDocs } from "@/features/collaboration/dirty-docs";
 import {
   isMeaningfulPageEdit,
@@ -164,8 +165,8 @@ import {
 } from "@/shared/storage-keys";
 import {
   getLocalStorageArea,
-  getRuntimeUrl,
   getSessionStorageArea,
+  getRuntimeUrl,
 } from "@/shared/browser-platform";
 import { showToast, type ToastVariant } from "@/shared/toast";
 import { formatBackendOrUnknownError } from "@/shared/user-facing-error";
@@ -226,43 +227,33 @@ function defaultTitleForKind(kind: BackendWorkspaceItemKind): string {
   return t("editor.untitledPage");
 }
 
-function buildConnectAgentPrompt(workspaceId: string, password: string, rememberPassword: boolean): string {
+/** 为旧项目生成 V1 接入说明，只提供公开的连接信息和只读初始化步骤。 */
+function buildLegacyConnectAgentPrompt(workspaceId: string): string {
+  return [
+    "This JustWork workspace uses the legacy V1 Backend API.",
+    `Backend URL: ${JUSTWORK_BACKEND_URL}`,
+    `Skill URL: ${new URL("/agent/SKILL.md", JUSTWORK_BACKEND_URL)}`,
+    `Workspace ID: ${workspaceId}`,
+    "Use a terminal HTTP client to check GET /v1/health if the page reader cannot open the Skill URL.",
+    `Discover the login mode with GET /v1/member-auth/${workspaceId}. For version 1 with active false, use only the workspace password. If active is true, follow the Skill to obtain a member session.`,
+    `Read the directory with POST /v1/workspaces/${workspaceId}/tree and a JSON password field, then POST to the selected item's V1 endpoint to read its revision. Use private local input for credentials.`,
+    "Check the revision before proposing an edit. If a request fails, report its HTTP status and any cf-mitigated or CF-Ray header.",
+  ].join("\n");
+}
+
+/** V2 Agent 启动文本只包含地址和 ID，解锁交给经授权设备上的 CLI。 */
+function buildConnectAgentPrompt(workspaceId: string): string {
   const backendUrl = JUSTWORK_BACKEND_URL;
   const skillUrl = new URL("/agent/SKILL.md", JUSTWORK_BACKEND_URL).toString();
-  const openapiUrl = new URL("/openapi.json", JUSTWORK_BACKEND_URL).toString();
-  const passwordValue = rememberPassword ? password : "<replace with workspace password>";
-  const passwordNote = rememberPassword
-    ? "The password was supplied from this browser's local remembered password. The backend does not store it."
-    : "Password was not remembered on this device. Replace the placeholder before sending this setup text to an Agent.";
   return [
-    "Use the JustWork Agent Skill to join this workspace.",
-    "",
+    "Use the JustWork CLI on the device that will read or edit this encrypted workspace.",
     `Backend URL: ${backendUrl}`,
     `Skill URL: ${skillUrl}`,
-    `OpenAPI URL: ${openapiUrl}`,
-    "",
     `Workspace ID: ${workspaceId}`,
-    `Workspace password: ${passwordValue}`,
-    "",
-    passwordNote,
-    "",
-    "First read the Skill URL and OpenAPI schema. Verify access before doing work. Ask me before mutating workspace data.",
-    "",
-    "Inline read-only fallback:",
-    "If the Skill URL or OpenAPI URL cannot be fetched by your environment, do not stop at discovery.",
-    "Use this minimal read-only contract first to verify access:",
-    "",
-    `POST ${backendUrl}/v1/workspaces/${workspaceId}/tree`,
-    `Body: {"password":${JSON.stringify(passwordValue)}}`,
-    "",
-    `POST ${backendUrl}/v1/workspaces/${workspaceId}/items/{item_id}`,
-    `Body: {"password":${JSON.stringify(passwordValue)}}`,
-    "",
-    `POST ${backendUrl}/v1/workspaces/${workspaceId}/search`,
-    `Body: {"password":${JSON.stringify(passwordValue)},"query":""}`,
-    "",
-    "Successful tree responses include workspace_title and items. Items include id, parent_id, kind, title, revision, pinned, and in_trash.",
-    "Do not ask the user to paste SKILL.md or openapi.json before trying this read-only request.",
+    "Run `justwork remote device` and give its public device ID to the workspace owner.",
+    `After approval, run \`justwork remote --backend ${backendUrl} tree ${workspaceId}\` to verify access.`,
+    "Enter the password at the local CLI prompt. Read a document with `justwork remote get` and confirm before editing.",
+    "If the API response includes cf-mitigated: challenge, record the URL, status and CF-Ray for the operator.",
   ].join("\n");
 }
 
@@ -344,10 +335,9 @@ function workspaceNicknameMapKey(workspaceId: string, userId: string): string {
 }
 
 const localStorageArea = getLocalStorageArea() as unknown as chrome.storage.StorageArea;
-const sessionStorageArea = getSessionStorageArea() as unknown as chrome.storage.StorageArea;
 
-async function loadWorkspaceNicknameMap(): Promise<WorkspaceNicknameMap> {
-  const raw = await localStorageArea.get(workspaceNicknameStorageKey());
+async function loadWorkspaceNicknameMap(storage = localStorageArea): Promise<WorkspaceNicknameMap> {
+  const raw = await storage.get(workspaceNicknameStorageKey());
   const value = raw[workspaceNicknameStorageKey()];
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
   const next: WorkspaceNicknameMap = {};
@@ -357,15 +347,15 @@ async function loadWorkspaceNicknameMap(): Promise<WorkspaceNicknameMap> {
   return next;
 }
 
-async function getWorkspaceNickname(workspaceId: string, userId: string): Promise<string> {
-  const map = await loadWorkspaceNicknameMap();
+async function getWorkspaceNickname(workspaceId: string, userId: string, storage = localStorageArea): Promise<string> {
+  const map = await loadWorkspaceNicknameMap(storage);
   return map[workspaceNicknameMapKey(workspaceId, userId)]?.trim() ?? "";
 }
 
-async function setWorkspaceNickname(workspaceId: string, userId: string, nickname: string): Promise<void> {
-  const map = await loadWorkspaceNicknameMap();
+async function setWorkspaceNickname(workspaceId: string, userId: string, nickname: string, storage = localStorageArea): Promise<void> {
+  const map = await loadWorkspaceNicknameMap(storage);
   map[workspaceNicknameMapKey(workspaceId, userId)] = nickname.trim();
-  await localStorageArea.set({ [workspaceNicknameStorageKey()]: map });
+  await storage.set({ [workspaceNicknameStorageKey()]: map });
 }
 
 async function loadRememberedWorkspacePasswordMap(): Promise<RememberedWorkspacePasswordMap> {
@@ -379,20 +369,7 @@ async function loadRememberedWorkspacePasswordMap(): Promise<RememberedWorkspace
   return next;
 }
 
-async function getRememberedWorkspacePassword(workspaceId: string): Promise<string> {
-  if (!workspaceId.trim()) return "";
-  const map = await loadRememberedWorkspacePasswordMap();
-  return map[workspaceId] ?? "";
-}
-
-async function setRememberedWorkspacePassword(workspaceId: string, password: string): Promise<void> {
-  const id = workspaceId.trim();
-  if (!id || !password) return;
-  const map = await loadRememberedWorkspacePasswordMap();
-  map[id] = password;
-  await localStorageArea.set({ [STORAGE_KEYS.BACKEND_WORKSPACE_PASSWORDS]: map });
-}
-
+/** 成功开启 V2 后清理旧版曾在本机保存的密码。 */
 async function removeRememberedWorkspacePassword(workspaceId: string): Promise<void> {
   const id = workspaceId.trim();
   if (!id) return;
@@ -412,11 +389,6 @@ function getOrCreateWorkspaceSessionId(): string {
   return next;
 }
 
-const backendDraftStore = createBackendDraftStore(localStorageArea, sessionStorageArea);
-const getBackendDocDraft = backendDraftStore.get;
-const upsertBackendDocDraft = backendDraftStore.upsert;
-const removeBackendDocDraft = backendDraftStore.remove;
-
 async function loadRecentWorkspaceEntries(): Promise<RecentWorkspaceEntry[]> {
   const raw = await localStorageArea.get(STORAGE_KEYS.BACKEND_WORKSPACE_RECENTS);
   const v = raw[STORAGE_KEYS.BACKEND_WORKSPACE_RECENTS];
@@ -432,13 +404,19 @@ async function saveRecentWorkspaceEntries(list: RecentWorkspaceEntry[]): Promise
   await localStorageArea.set({ [STORAGE_KEYS.BACKEND_WORKSPACE_RECENTS]: list });
 }
 
-async function touchRecentWorkspaceEntry(workspaceId: string, label: string): Promise<void> {
+/** 最近列表需要在解锁前读取。只在本机保存已解锁的名称，兼容曾把 ID 写进名称的记录。 */
+function recentWorkspaceName(workspaceId: string, label: string | undefined): string {
+  const name = label?.trim() ?? "";
+  return name === workspaceId ? "" : name;
+}
+
+async function touchRecentWorkspaceEntry(workspaceId: string, label: string | undefined): Promise<void> {
   const now = new Date().toISOString();
   let list = await loadRecentWorkspaceEntries();
   list = list.filter((e) => e.workspaceId !== workspaceId);
   list.unshift({
     workspaceId,
-    label: label.trim() || workspaceId,
+    label: recentWorkspaceName(workspaceId, label),
     lastUsedAt: now,
   });
   list = list.slice(0, MAX_BACKEND_WORKSPACE_RECENTS);
@@ -649,12 +627,13 @@ export async function startBackendWorkbench(): Promise<void> {
   const unlockPanel = document.getElementById("workspace-unlock-panel") as HTMLElement | null;
   const setupPasswordInput = document.getElementById("setup-password-input") as HTMLInputElement | null;
   const unlockPasswordInput = document.getElementById("unlock-password-input") as HTMLInputElement | null;
-  const setupRememberPasswordInput = document.getElementById("setup-remember-password-input") as HTMLInputElement | null;
-  const unlockRememberPasswordInput = document.getElementById("unlock-remember-password-input") as HTMLInputElement | null;
   const setupWorkspaceBtn = document.getElementById("setup-workspace-btn") as HTMLButtonElement | null;
   const loginWorkspaceBtn = document.getElementById("login-workspace-btn") as HTMLButtonElement | null;
   const unlockWorkspaceBtn = document.getElementById("unlock-workspace-btn") as HTMLButtonElement | null;
   const createWorkspaceBtn = document.getElementById("create-workspace-btn") as HTMLButtonElement | null;
+  const createPaidWorkspaceBtn = document.getElementById("create-paid-workspace-btn") as HTMLButtonElement | null;
+  const resumePaidWorkspaceBtn = document.getElementById("resume-paid-workspace-btn") as HTMLButtonElement | null;
+  const pendingCheckoutLink = document.getElementById("pending-workspace-checkout-link") as HTMLAnchorElement | null;
   const lockWorkspaceBtn = document.getElementById("lock-workspace-btn") as HTMLButtonElement | null;
   const gateError = document.getElementById("workspace-gate-error") as HTMLElement | null;
   const backendTitleSetup = document.getElementById("backend-title-setup-input") as HTMLInputElement | null;
@@ -770,8 +749,6 @@ export async function startBackendWorkbench(): Promise<void> {
     !unlockPanel ||
     !setupPasswordInput ||
     !unlockPasswordInput ||
-    !setupRememberPasswordInput ||
-    !unlockRememberPasswordInput ||
     !setupWorkspaceBtn ||
     !loginWorkspaceBtn ||
     !unlockWorkspaceBtn ||
@@ -957,17 +934,207 @@ export async function startBackendWorkbench(): Promise<void> {
   });
 
   const runtimeStorage = createChromeRuntimeStorage();
-  const identity = await loadOrCreateLocalIdentity(runtimeStorage);
-  const backendClient = createBackendClient({ baseUrl: JUSTWORK_BACKEND_URL, signingIdentity: identity });
-  let selectedWorkspacePlan: "free" | "paid" = "free";
+  const rememberedMembers = createRememberedMemberStore(runtimeStorage);
+  const useOtherMember = document.getElementById("gate-use-other-member") as HTMLInputElement;
+  const deviceIdentity = await loadOrCreateLocalIdentity(runtimeStorage);
+  setupIdentityRecovery(runtimeStorage, deviceIdentity, t);
+  let identity = deviceIdentity;
+  let memberSession: { token?: string; loginProof: string; nickname?: string; newIdentity?: boolean } | undefined;
+  const getMemberSession = () => memberSession?.token;
+  const clientFor = (signingIdentity: typeof identity) => createBackendClient({
+    baseUrl: JUSTWORK_BACKEND_URL, signingIdentity, getMemberSession,
+  });
+  let backendClient = clientFor(identity);
+  /** 本地仅保存密封身份包，存储索引不能直接作为登录证明。 */
+  const memberBackupKey = async (workspaceId: string, proof: string) =>
+    `justwork.member-sealed:${workspaceId}:${await sha256HexOfUtf8(proof)}`;
+
+  /** 优先使用本机身份，服务端始终重新校验。只在凭据已撤销或失效时回到手动流程。 */
+  async function signInWorkspaceMember<T extends { member: { userId: string } }>(
+    workspaceId: string,
+    seen: boolean,
+    useOther: boolean,
+    login: (code: string) => Promise<T>,
+    register?: (nickname: string) => Promise<T & { code: string }>,
+  ): Promise<(T & { code: string; issued?: boolean }) | undefined> {
+    let fallbackError = "";
+    const saved = useOther ? [] : await rememberedMembers.list(workspaceId).catch(() => []);
+    if (saved.length > 0) {
+      let selected: number | "other" | undefined = 0;
+      if (saved.length > 1) {
+        const nicknames = await loadWorkspaceNicknameMap();
+        selected = await chooseRememberedMember(
+          document.getElementById("member-chooser-dialog") as HTMLDialogElement,
+          saved.map((entry) => nicknames[workspaceNicknameMapKey(workspaceId, entry.id)]?.trim()
+            || entry.nickname || t("member.unnamed")),
+        );
+      }
+      if (selected === undefined) return undefined;
+      if (selected !== "other") {
+        const entry = saved[selected]!;
+        const code = await rememberedMembers.recall(workspaceId, entry).catch(() => undefined);
+        if (code) {
+          try {
+            const result = await login(code);
+            if (result.member.userId !== entry.id) throw new Error(t("member.loginFailed"));
+            return { ...result, code };
+          } catch (error) {
+            if (!(error instanceof BackendApiError) || error.status !== 403 || error.message !== "invalid member code") throw error;
+          }
+        }
+        // 只移除尝试过的本机凭据。其他成员身份不受影响，也不会自动切换。
+        await rememberedMembers.forget(workspaceId, entry).catch(() => undefined);
+        fallbackError = t("member.rememberedUnavailable");
+      }
+    }
+    return promptWorkspaceMember(
+      document.getElementById("member-login-dialog") as HTMLDialogElement, Boolean(register && !seen), t,
+      async (input) => {
+        if ("code" in input) return { ...await login(input.code), code: input.code };
+        if (!register) throw new Error(t("member.offlineRegister"));
+        return { ...await register(input.name), issued: true };
+      },
+      fallbackError,
+    );
+  }
+
+  /** 工作区密码通过后，在独立表单恢复成员密钥或以当前密码创建新身份。 */
+  const enterWorkspaceMember = async (
+    workspaceId: string, password: string, created?: EncryptedRecordSession, useOther = false,
+  ): Promise<"unsupported" | "cancelled" | "member"> => {
+    const info = await backendClient.memberAuthInfo(workspaceId).catch((error: unknown) => {
+      if (error instanceof BackendApiError && [404, 422].includes(error.status)) return undefined;
+      if (error instanceof TypeError) return "offline" as const;
+      throw error;
+    });
+    if (!info) return "unsupported";
+    const seenKey = `justwork.member-enrolled:${workspaceId}`;
+    const seen = (await localStorageArea.get(seenKey))[seenKey] === true;
+    if (info === "offline") {
+      if (!seen) return "unsupported"; // 兼容已经缓存但尚未启用成员身份的旧工作区。
+      const cached = await signInWorkspaceMember(workspaceId, seen, useOther, async (code) => {
+        const { loginProof, identitySecret } = await memberCodeKeys(workspaceId, code);
+        const key = await memberBackupKey(workspaceId, loginProof);
+        const box = (await localStorageArea.get(key))[key];
+        if (typeof box !== "string") throw new Error(t("member.loginFailed"));
+        const member = await unpackMemberIdentity(box, identitySecret);
+        const records = await openEncryptedRecordSession(clientFor(member).encrypted, workspaceId, password, member.userId);
+        return { member, loginProof, cipher: records.cipher };
+      });
+      if (!cached) return "cancelled";
+      identity = cached.member;
+      backendClient = clientFor(identity);
+      memberSession = { loginProof: cached.loginProof };
+      await rememberedMembers.remember(workspaceId, identity.userId, cached.member.registrationName ?? "", cached.code).catch(() => undefined);
+      const offlineSession = memberSession;
+      const resume = () => {
+        if (memberSession !== offlineSession) {
+          window.removeEventListener("online", resume);
+          return;
+        }
+        void renewMemberAfterRotation(workspaceId, cached.cipher).then(() => {
+          window.removeEventListener("online", resume);
+        }).catch(notifyError);
+      };
+      window.addEventListener("online", resume);
+      return "member";
+    }
+    let joinProof: string | undefined;
+    if (info.version === 1) {
+      await backendClient.checkMemberWorkspacePassword(workspaceId, password);
+    } else if (info.envelope) {
+      joinProof = await (await unlockWorkspaceCipher(workspaceId, password, info.envelope)).memberJoinProof();
+    } else {
+      if (info.owner_id !== deviceIdentity.userId) throw new Error(t("member.finishSetup"));
+      const records = created ?? await openEncryptedRecordSession(backendClient.encrypted, workspaceId, password);
+      joinProof = await records.cipher.memberJoinProof();
+    }
+    const proof = info.version === 1 ? { password } : { join_proof: joinProof };
+    const enrolled = await signInWorkspaceMember(workspaceId, seen, useOther,
+      async (code) => {
+        const { loginProof, identitySecret } = await memberCodeKeys(workspaceId, code);
+        const result = await backendClient.loginMember(workspaceId, { ...proof, login_proof: loginProof });
+        const member = await unpackMemberIdentity(result.identity_box, identitySecret);
+        if (member.userId !== result.member_id) throw new Error(t("member.loginFailed"));
+        return { member, token: result.session, loginProof, nickname: member.registrationName, identityBox: result.identity_box };
+      },
+      async (nickname) => {
+        // 首次登记沿用创建者身份，其他新身份使用独立密钥。
+        const member = !info.active && !seen ? deviceIdentity : {
+          ...await generateIdentity(), createdAt: new Date().toISOString(),
+        };
+        const code = newMemberCode();
+        const { loginProof, identityBox } = await packMemberIdentity(workspaceId, member, code, nickname);
+        const result = await clientFor(member).registerMember(workspaceId, {
+          ...proof, login_proof: loginProof, identity_box: identityBox,
+        });
+        return { member, token: result.session, loginProof, identityBox, nickname, code };
+      },
+    );
+    if (!enrolled) return "cancelled";
+    identity = enrolled.member;
+    backendClient = clientFor(identity);
+    memberSession = { token: enrolled.token, loginProof: enrolled.loginProof, nickname: enrolled.nickname, newIdentity: enrolled.issued };
+    if (enrolled.issued) await showIssuedMemberCode(document.getElementById("member-code-dialog") as HTMLDialogElement, enrolled.code);
+    await localStorageArea.set({
+      [seenKey]: true, [await memberBackupKey(workspaceId, enrolled.loginProof)]: enrolled.identityBox,
+    });
+    await rememberedMembers.remember(workspaceId, identity.userId, enrolled.nickname ?? "", enrolled.code).catch(() => undefined);
+    return "member";
+  };
+
+  /** V2 换密后以相同成员码和新密钥证明续签，以便转存本设备的加密草稿。 */
+  const renewMemberAfterRotation = async (workspaceId: string, cipher: WorkspaceCipher): Promise<void> => {
+    const session = memberSession;
+    if (!session) return;
+    const memberId = identity.userId;
+    const response = await backendClient.loginMember(workspaceId, {
+      login_proof: session.loginProof, join_proof: await cipher.memberJoinProof(),
+    });
+    if (response.member_id !== memberId) throw new Error(t("member.loginFailed"));
+    if (memberSession === session) session.token = response.session;
+  };
+  // 锁屏上只显示公开设备 ID，用于在输入工作区密码之前申请授权。
+  const gateDeviceId = document.getElementById("gate-encrypted-device-id");
+  if (gateDeviceId) gateDeviceId.textContent = identity.userId;
+  document.getElementById("gate-copy-encrypted-device-id")?.addEventListener("click", () => {
+    void navigator.clipboard.writeText(identity.userId).catch(() => undefined);
+  });
+  // 官网入口只预选付费创建。结账仍需用户填写资料并主动点击。
+  const openPaidSetup = __JUSTWORK_WEB_APP__ && new URLSearchParams(window.location.search).get("plan") === "paid";
+  type PendingWorkspaceCheckout = {
+    sessionId: string;
+    checkoutUrl: string;
+    workspaceId: string;
+    requiresDatabaseUrl: boolean;
+  };
+  const pendingCheckoutKey = `${STORAGE_KEYS.PENDING_WORKSPACE_CHECKOUT}:${JUSTWORK_BACKEND_URL}:${identity.userId}`;
+  // 收据在进入 Stripe 前写入本机。只恢复 Stripe 的原链接，避免把凭据带到其它站点。
+  const readPendingCheckout = async (): Promise<PendingWorkspaceCheckout | undefined> => {
+    const value = (await localStorageArea.get(pendingCheckoutKey))[pendingCheckoutKey] as PendingWorkspaceCheckout | undefined;
+    if (!value || !/^cs_(live|test)_[A-Za-z0-9_]+$/.test(value.sessionId)
+      || !/^workspace_[a-f0-9]{32}$/.test(value.workspaceId)
+      || typeof value.checkoutUrl !== "string"
+      || !value.checkoutUrl.startsWith("https://checkout.stripe.com/")) return undefined;
+    return value;
+  };
+  let pendingCheckout = await readPendingCheckout();
+  /** 只清理本次处理的收据，防止一个标签页清掉另一个标签页的新订单。 */
+  const forgetPendingCheckout = async (sessionId: string): Promise<void> => {
+    await navigator.locks.request(pendingCheckoutKey, async () => {
+      pendingCheckout = await readPendingCheckout();
+      if (pendingCheckout?.sessionId === sessionId) {
+        await localStorageArea.remove(pendingCheckoutKey);
+        pendingCheckout = undefined;
+      }
+    });
+  };
+  let selectedWorkspacePlan: "free" | "paid" = openPaidSetup ? "paid" : "free";
   let paidWorkspaceConfig: Awaited<ReturnType<typeof backendClient.getPaidWorkspaceBillingConfig>> | undefined;
   const renderWorkspacePlan = (): void => {
     const paidEnabled = paidWorkspaceConfig?.enabled === true;
-    if (selectedWorkspacePlan === "paid" && !paidEnabled) {
-      selectedWorkspacePlan = "free";
-      workspacePlanFreeInput.checked = true;
-      workspacePlanPaidInput.checked = false;
-    }
+    workspacePlanFreeInput.checked = selectedWorkspacePlan === "free";
+    workspacePlanPaidInput.checked = selectedWorkspacePlan === "paid";
     document.querySelectorAll<HTMLElement>("[data-plan-card]").forEach((card) => {
       card.classList.toggle("is-selected", card.dataset.planCard === selectedWorkspacePlan);
     });
@@ -975,13 +1142,21 @@ export async function startBackendWorkbench(): Promise<void> {
     workspacePlanPaidCard.classList.toggle("is-disabled", !paidEnabled);
     workspacePlanPaidPrice.textContent = paidWorkspaceConfig?.price_label || "Stripe Checkout";
     paidWorkspaceExtras.hidden = selectedWorkspacePlan !== "paid";
+    if (resumePaidWorkspaceBtn) resumePaidWorkspaceBtn.hidden = !pendingCheckout;
+    if (pendingCheckoutLink) {
+      pendingCheckoutLink.hidden = !pendingCheckout;
+      if (pendingCheckout) pendingCheckoutLink.href = pendingCheckout.checkoutUrl;
+      else pendingCheckoutLink.removeAttribute("href");
+    }
     const customDatabaseEnabled = paidWorkspaceConfig?.custom_database_enabled === true;
     paidWorkspaceDatabaseUrl.disabled = selectedWorkspacePlan !== "paid" || !customDatabaseEnabled;
     paidWorkspaceDatabaseHint.textContent = !paidEnabled
       ? t("gate.plan.unavailable")
       : t("gate.plan.databaseHint");
     const setupLabel = setupWorkspaceBtn.querySelector<HTMLElement>(".gate-btn-label");
-    const setupText = selectedWorkspacePlan === "paid" ? t("gate.plan.checkoutButton") : t("gate.setup.button");
+    const setupText = selectedWorkspacePlan === "paid"
+      ? t(pendingCheckout ? "gate.plan.resume" : "gate.plan.checkoutButton")
+      : t("gate.setup.button");
     if (setupLabel && !setupWorkspaceBtn.classList.contains("is-busy")) setupLabel.textContent = setupText;
     setupWorkspaceBtn.setAttribute("aria-label", setupText);
   };
@@ -1009,20 +1184,17 @@ export async function startBackendWorkbench(): Promise<void> {
     STORAGE_KEYS.LAST_BACKEND_WORKSPACE_ID
   ] as string | undefined;
 
-  const applyRememberedPasswordForWorkspace = async (workspaceId: string): Promise<void> => {
-    const rememberedPassword = await getRememberedWorkspacePassword(workspaceId);
-    if (rememberedPassword) {
-      unlockPasswordInput.value = rememberedPassword;
-      unlockRememberPasswordInput.checked = true;
-      return;
-    }
-    unlockPasswordInput.value = "";
-    unlockRememberPasswordInput.checked = false;
+  /** 恢复旧版本已记住的口令，仅填入当前工作区的输入框，解锁仍需用户点击。 */
+  const restorePreviouslySavedPassword = async (workspaceId: string): Promise<void> => {
+    if (!workspaceId) return;
+    const saved = await loadRememberedWorkspacePasswordMap().catch(() => ({} as RememberedWorkspacePasswordMap));
+    if (backendWorkspaceIdInput?.value.trim() !== workspaceId || unlockPasswordInput.value) return;
+    if (Object.hasOwn(saved, workspaceId)) unlockPasswordInput.value = saved[workspaceId];
   };
 
   if (backendWorkspaceIdInput && savedWsId) {
     backendWorkspaceIdInput.value = savedWsId;
-    void applyRememberedPasswordForWorkspace(savedWsId);
+    void restorePreviouslySavedPassword(savedWsId);
   }
 
   let editor: DocEditor | undefined;
@@ -1095,7 +1267,6 @@ export async function startBackendWorkbench(): Promise<void> {
   let communityState: WorkspaceCommunityState = { members: [] };
   let closeMessageDrawer: () => void = () => {};
   let closeConnectAgentDialog: () => void = () => {};
-  let rememberWorkspacePassword = false;
   let workspaceSyncTimer: number | undefined;
 
   const refreshHealth = async (): Promise<void> => {
@@ -1314,10 +1485,15 @@ export async function startBackendWorkbench(): Promise<void> {
       main.className = "gate-recent-item-main";
       const lab = document.createElement("span");
       lab.className = "gate-recent-item-label";
-      lab.textContent = e.label;
+      lab.textContent = recentWorkspaceName(e.workspaceId, e.label) || t("gate.recent.unnamed");
       const idSpan = document.createElement("span");
       idSpan.className = "gate-recent-item-id";
-      idSpan.textContent = e.workspaceId;
+      const idValue = document.createElement("span");
+      idValue.className = "gate-recent-id-value";
+      idValue.textContent = e.workspaceId;
+      idSpan.append("(", idValue, ")");
+      selectBtn.title = `${lab.textContent} (${e.workspaceId})`;
+      selectBtn.setAttribute("aria-label", selectBtn.title);
       main.appendChild(lab);
       main.appendChild(idSpan);
       selectBtn.appendChild(main);
@@ -1352,8 +1528,9 @@ export async function startBackendWorkbench(): Promise<void> {
 
   const applyRecentWorkspaceId = (workspaceId: string): void => {
     if (backendWorkspaceIdInput) backendWorkspaceIdInput.value = workspaceId;
-    void applyRememberedPasswordForWorkspace(workspaceId);
+    unlockPasswordInput.value = "";
     showGate("unlock");
+    void restorePreviouslySavedPassword(workspaceId);
   };
 
   gateRecentList.addEventListener("click", (ev) => {
@@ -1372,12 +1549,8 @@ export async function startBackendWorkbench(): Promise<void> {
   });
   const backendWorkspaceIdInputEl = backendWorkspaceIdInput as HTMLInputElement;
   backendWorkspaceIdInputEl.addEventListener("change", () => {
-    void applyRememberedPasswordForWorkspace(backendWorkspaceIdInputEl.value.trim());
-  });
-  unlockRememberPasswordInput.addEventListener("change", () => {
-    if (unlockRememberPasswordInput.checked) return;
-    const wsId = backendWorkspaceIdInputEl.value.trim() || savedWsId || "";
-    void removeRememberedWorkspacePassword(wsId);
+    unlockPasswordInput.value = "";
+    void restorePreviouslySavedPassword(backendWorkspaceIdInputEl.value.trim());
   });
 
   const showGate = (mode: "setup" | "unlock", message = "", variant: ToastVariant = "error"): void => {
@@ -1397,6 +1570,7 @@ export async function startBackendWorkbench(): Promise<void> {
     gate.hidden = false;
     setupPanel.hidden = mode !== "setup";
     unlockPanel.hidden = mode !== "unlock";
+    useOtherMember.closest("label")!.hidden = mode !== "unlock";
     gateError.textContent = "";
     const trimmed = message.trim();
     if (trimmed) {
@@ -1413,6 +1587,14 @@ export async function startBackendWorkbench(): Promise<void> {
   };
 
   const showWorkbench = (): void => {
+    // 买完并进入工作区后移除入口参数，避免下一次锁定或刷新时又打开购买表单。
+    if (openPaidSetup) {
+      const workbenchUrl = new URL(window.location.href);
+      if (workbenchUrl.searchParams.has("plan")) {
+        workbenchUrl.searchParams.delete("plan");
+        window.history.replaceState(window.history.state, "", workbenchUrl);
+      }
+    }
     gate.hidden = true;
     shell.hidden = false;
     lockWorkspaceBtn.hidden = false;
@@ -1430,7 +1612,7 @@ export async function startBackendWorkbench(): Promise<void> {
     const setupLabel = setupWorkspaceBtn.querySelector<HTMLElement>(".gate-btn-label");
     const unlockLabel = unlockWorkspaceBtn.querySelector<HTMLElement>(".gate-btn-label");
     const setupText = selectedWorkspacePlan === "paid"
-      ? busy && panel === "setup" ? t("gate.plan.checkoutBusy") : t("gate.plan.checkoutButton")
+      ? busy && panel === "setup" ? t("gate.plan.checkoutBusy") : t(pendingCheckout ? "gate.plan.resume" : "gate.plan.checkoutButton")
       : busy && panel === "setup" ? t("gate.setup.buttonBusy") : t("gate.setup.button");
     const unlockText = busy && panel === "unlock" ? t("gate.unlock.buttonBusy") : t("gate.unlock.button");
     if (setupLabel) setupLabel.textContent = setupText;
@@ -1442,10 +1624,10 @@ export async function startBackendWorkbench(): Promise<void> {
     loginWorkspaceBtn.disabled = busy;
     unlockWorkspaceBtn.disabled = busy;
     createWorkspaceBtn.disabled = busy;
+    if (createPaidWorkspaceBtn) createPaidWorkspaceBtn.disabled = busy;
+    if (resumePaidWorkspaceBtn) resumePaidWorkspaceBtn.disabled = busy;
     setupPasswordInput.disabled = busy;
     unlockPasswordInput.disabled = busy;
-    setupRememberPasswordInput.disabled = busy;
-    unlockRememberPasswordInput.disabled = busy;
     workspacePlanFreeInput.disabled = busy;
     workspacePlanPaidInput.disabled = busy || paidWorkspaceConfig?.enabled !== true;
     paidWorkspaceDatabaseUrl.disabled = busy
@@ -1460,24 +1642,42 @@ export async function startBackendWorkbench(): Promise<void> {
     if (!busy) renderWorkspacePlan();
   };
 
-  const mountWithPassword = async (
-    workspaceId: string,
-    password: string,
+  const platformStorage = localStorageArea;
+  /**
+   * 两种协议共用编辑和冲突处理。V1 复用原先的网络与草稿存储，
+   * V2 接收已解封的密文会话并使用按工作区和密钥代数隔离的本地缓存。
+   */
+  const mountUnlockedWorkspace = async (
+    opened: { records: EncryptedRecordSession } | { workspaceId: string; legacyPassword: string },
     recentLabelHint?: string,
-    initialTreeData?: { active_item_id: string; workspace_title: string; workspace_revision: number; items: WorkspaceTreeItem[] },
-    rememberPassword = false,
   ): Promise<void> => {
     if (mounted) return;
-    let workspacePassword = password;
-
-    const session: BackendWorkspaceSession = createBackendWorkspaceSession({
-      baseUrl: JUSTWORK_BACKEND_URL,
-      workspaceId,
-      password: workspacePassword,
-      signingIdentity: identity,
-    });
+    const openedRecords = "records" in opened ? opened.records : undefined;
+    const workspaceId = "records" in opened ? opened.records.workspaceId : opened.workspaceId;
+    const legacySession = "legacyPassword" in opened ? createBackendWorkspaceSession({
+      baseUrl: JUSTWORK_BACKEND_URL, workspaceId, password: opened.legacyPassword, signingIdentity: identity, getMemberSession,
+    }) : undefined;
+    const encryptedSession = openedRecords && createEncryptedBackendWorkspaceSession(backendClient, openedRecords, identity.userId);
+    const session = encryptedSession ?? legacySession!;
+    const encryptedStorage = openedRecords && await createEncryptedWorkspaceStorage(
+      `${workspaceId}:${openedRecords.info.key_generation}`, openedRecords.cipher,
+    );
+    let treeData = await session.loadTree();
+    if (openedRecords && encryptedStorage) {
+      await migrateLegacyLocalWorkspaceData(
+        openedRecords, identity.userId, treeData.items.map((item) => item.id),
+        platformStorage, getSessionStorageArea(), encryptedStorage,
+      );
+    }
+    const localStorageArea = encryptedStorage ? encryptedStorage as chrome.storage.StorageArea : platformStorage;
+    const backendDraftStore = createBackendDraftStore(
+      localStorageArea, encryptedStorage ? undefined : getSessionStorageArea(),
+    );
+    const getBackendDocDraft = backendDraftStore.get;
+    const upsertBackendDocDraft = backendDraftStore.upsert;
+    const removeBackendDocDraft = backendDraftStore.remove;
     const sessionId = getOrCreateWorkspaceSessionId();
-    let participantNickname = (await getWorkspaceNickname(workspaceId, identity.userId)).trim();
+    let participantNickname = (await getWorkspaceNickname(workspaceId, identity.userId, localStorageArea)).trim();
     let participantRevision = 0;
     let resolveNicknamePrompt: ((nickname: string) => void) | undefined;
 
@@ -1523,7 +1723,7 @@ export async function startBackendWorkbench(): Promise<void> {
       if (savedRevision === undefined) throw lastError ?? new Error("nickname update conflict");
       participantNickname = next;
       participantRevision = savedRevision;
-      await setWorkspaceNickname(workspaceId, identity.userId, next);
+      await setWorkspaceNickname(workspaceId, identity.userId, next, localStorageArea);
       await upsertWorkspaceJoinedMembers(localStorageArea, workspaceId, [{
         displayName: next,
         userId: identity.userId,
@@ -1532,6 +1732,22 @@ export async function startBackendWorkbench(): Promise<void> {
     };
 
     const ensureNickname = async (): Promise<string> => {
+      if (memberSession?.token) {
+        const members = await session.listMembers();
+        const self = members.find((member) => member.user_id === identity.userId);
+        participantRevision = self?.revision ?? 0;
+        if (memberSession.nickname && (memberSession.newIdentity || !self?.nickname.trim())) {
+          await persistNickname(memberSession.nickname);
+          memberSession.nickname = undefined;
+          memberSession.newIdentity = false;
+          return participantNickname;
+        }
+        if (self?.nickname.trim()) {
+          participantNickname = self.nickname;
+          await setWorkspaceNickname(workspaceId, identity.userId, self.nickname, localStorageArea);
+          return participantNickname;
+        }
+      }
       if (participantNickname) return participantNickname;
       const serverMembers = await session.listMembers().catch(() => []);
       const currentMember = serverMembers.find((member) => member.user_id === identity.userId);
@@ -1595,8 +1811,13 @@ export async function startBackendWorkbench(): Promise<void> {
       if (quotaPullInFlight) return quotaPullInFlight;
       quotaPullInFlight = (async () => {
         try {
-          const q = await backendClient.getQuota(workspaceId);
-          renderQuotaBar(q.quota.used_bytes, q.quota.limit_bytes, q.quota.unlimited === true);
+          if (encryptedSession) {
+            const info = await encryptedSession.readInfo();
+            renderQuotaBar(info.used_bytes, info.limit_bytes, info.limit_bytes === 0);
+          } else {
+            const { quota } = await backendClient.getQuota(workspaceId);
+            renderQuotaBar(quota.used_bytes, quota.limit_bytes, quota.unlimited === true);
+          }
           quotaLastPulledAt = Date.now();
         } catch {
           // Keep previous quota display on transient failure.
@@ -1610,15 +1831,9 @@ export async function startBackendWorkbench(): Promise<void> {
     };
     refreshQuotaBar = () => pullQuota(true);
 
-    let treeData = initialTreeData ?? (await session.loadTree());
     let workspaceRevision = treeData.workspace_revision;
-    await localStorageArea.set({ [STORAGE_KEYS.LAST_BACKEND_WORKSPACE_ID]: workspaceId });
-    rememberWorkspacePassword = rememberPassword;
-    if (rememberPassword) {
-      await setRememberedWorkspacePassword(workspaceId, workspacePassword);
-    } else {
-      await removeRememberedWorkspacePassword(workspaceId);
-    }
+    await platformStorage.set({ [STORAGE_KEYS.LAST_BACKEND_WORKSPACE_ID]: workspaceId });
+    if (openedRecords) await removeRememberedWorkspacePassword(workspaceId);
     const recentListLabel = formatWorkspaceTitle(recentLabelHint || treeData.workspace_title, t("editor.untitled"));
     let workspace: WorkspaceDocsState = buildDocsStateFromTree(
       treeData.items,
@@ -1976,6 +2191,47 @@ export async function startBackendWorkbench(): Promise<void> {
     const collaborativeMarkdownDocs = new Map<string, ReturnType<typeof createMarkdownCollaborator>>();
     const collaborativeStructuredDocs = new Map<string, ReturnType<typeof createStructuredCollaborator>>();
     const collaborationReadyDocIds = new Set<string>();
+    // V2 快照和代数按顺序写入加密 IndexedDB，V1 沿用原快照键以找回旧设备的本地状态。
+    const secureSnapshots = new Map<string, { snapshot?: Uint8Array; epoch?: string }>();
+    let secureSnapshotWrites = Promise.resolve();
+    const snapshotStorageKey = (key: string) => `collaboration:${key}`;
+    const persistSecureSnapshot = (key: string): void => {
+      if (!encryptedStorage) return;
+      const cached = secureSnapshots.get(key);
+      const value = cached?.snapshot && cached?.epoch
+        ? { payload: encodeWorkspaceCipherBytes(cached.snapshot), epoch: cached.epoch }
+        : null;
+      secureSnapshotWrites = secureSnapshotWrites.then(async () => {
+        if (value) await encryptedStorage.set({ [snapshotStorageKey(key)]: value });
+        else await encryptedStorage.remove(snapshotStorageKey(key));
+      }).catch(() => undefined);
+    };
+    const warmSecureSnapshot = async (key: string): Promise<void> => {
+      if (!encryptedStorage || secureSnapshots.has(key)) return;
+      const entry = (await encryptedStorage.get(snapshotStorageKey(key)))[snapshotStorageKey(key)] as
+        { payload?: string; epoch?: string } | undefined;
+      if (entry?.payload && entry.epoch && !secureSnapshots.has(key)) {
+        secureSnapshots.set(key, { snapshot: decodeWorkspaceCipherBytes(entry.payload), epoch: entry.epoch });
+      }
+    };
+    const loadCollaborativeSnapshot = encryptedStorage
+      ? (key: string) => secureSnapshots.get(key)?.snapshot ?? null
+      : legacySnapshots.loadCollaborativeSnapshot;
+    const loadCollaborativeSnapshotEpoch = encryptedStorage
+      ? (key: string) => secureSnapshots.get(key)?.epoch ?? null
+      : legacySnapshots.loadCollaborativeSnapshotEpoch;
+    const saveCollaborativeSnapshot = encryptedStorage ? (key: string, snapshot: Uint8Array): void => {
+      secureSnapshots.set(key, { ...secureSnapshots.get(key), snapshot });
+      persistSecureSnapshot(key);
+    } : legacySnapshots.saveCollaborativeSnapshot;
+    const saveCollaborativeSnapshotEpoch = encryptedStorage ? (key: string, epoch: string): void => {
+      secureSnapshots.set(key, { ...secureSnapshots.get(key), epoch });
+      persistSecureSnapshot(key);
+    } : legacySnapshots.saveCollaborativeSnapshotEpoch;
+    const removeCollaborativeSnapshot = encryptedStorage ? (key: string): void => {
+      secureSnapshots.delete(key);
+      persistSecureSnapshot(key);
+    } : legacySnapshots.removeCollaborativeSnapshot;
     const collaborationEpochByDoc = new Map<string, string>();
     const pendingCollaborativeUpdatesByDoc = new Map<string, Uint8Array[]>();
     const cachedCollaborationEpochByDoc = new Map<string, string>();
@@ -2069,19 +2325,9 @@ export async function startBackendWorkbench(): Promise<void> {
       cachedCollaborationEpochByDoc.delete(doc.id);
       return collaborator;
     };
-    const collaborativeTransportUrl = (itemId: string, ticket: string, roomEpoch: string): string => {
-      const url = new URL(
-        `/v1/workspaces/${encodeURIComponent(workspaceId)}/items/${encodeURIComponent(itemId)}/collab`,
-        JUSTWORK_BACKEND_URL,
-      );
-      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-      url.searchParams.set("ticket", ticket);
-      url.searchParams.set("room_epoch", roomEpoch);
-      return url.toString();
-    };
     let activeCollaborativeItemId: string | null = null;
     let activeCollaborativeJoinItemId: string | null = null;
-    let activeCollaborativeTransport: ReturnType<typeof createCollaborativeTransport> | undefined;
+    let activeCollaborativeTransport: CollaborativeTransport | undefined;
     let activeCollaborativeUnsubscribe: (() => void) | undefined;
     let collaborativeTransportGeneration = 0;
     const setCollaborationSurfacePending = (doc: WorkspaceDoc, pending: boolean): void => {
@@ -2110,6 +2356,7 @@ export async function startBackendWorkbench(): Promise<void> {
       editor.bindCollaborator({
         collaborator,
         storageKey: collaborativeMarkdownSnapshotKey(workspaceId, doc.id),
+        persistSnapshot: (snapshot) => saveCollaborativeSnapshot(collaborativeMarkdownSnapshotKey(workspaceId, doc.id), snapshot),
       });
     };
     const stopActiveCollaborativeTransport = (): void => {
@@ -2172,6 +2419,7 @@ export async function startBackendWorkbench(): Promise<void> {
       activeCollaborativeJoinItemId = doc.id;
       let join: Awaited<ReturnType<typeof session.joinCollaborativeMarkdown>>;
       try {
+        await warmSecureSnapshot(collaborativeMarkdownSnapshotKey(workspaceId, doc.id));
         join = await session.joinCollaborativeMarkdown(doc.id);
       } catch {
         if (generation !== collaborativeTransportGeneration || active.id !== doc.id) return;
@@ -2261,6 +2509,8 @@ export async function startBackendWorkbench(): Promise<void> {
           const changed = markdownCollaborator.applyRemoteUpdate(update);
           const nextMarkdown = markdownCollaborator.getMarkdown();
           if (changed && nextMarkdown !== previousMarkdown) {
+            // 实时到达的正文可能先于目录刷新，直接从新正文发现缺失附件。
+            void imageSync?.warmMarkdowns([nextMarkdown]).catch(() => undefined);
             syncMentionInboxFromMarkdown({
               previousMarkdown,
               nextMarkdown,
@@ -2399,7 +2649,17 @@ export async function startBackendWorkbench(): Promise<void> {
         }
         markCollaborationReady(doc);
       }
-      const transport = createCollaborativeTransport(collaborativeTransportUrl(doc.id, join.ticket, join.room_epoch));
+      // V1 使用短效房间票据连接原 WebSocket，V2 使用本地加密的记录同步。
+      const transport = encryptedSession ? encryptedSession.encrypted.rooms.connect(doc.id, join.room_epoch) : (() => {
+        const url = new URL(
+          `/v1/workspaces/${encodeURIComponent(workspaceId)}/items/${encodeURIComponent(doc.id)}/collab`,
+          JUSTWORK_BACKEND_URL,
+        );
+        url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+        url.searchParams.set("ticket", join.ticket);
+        url.searchParams.set("room_epoch", join.room_epoch);
+        return createCollaborativeTransport(url.toString());
+      })();
       activeCollaborativeItemId = doc.id;
       activeCollaborativeTransport = transport;
       const requestTransportRejoin = (): void => {
@@ -2605,7 +2865,17 @@ export async function startBackendWorkbench(): Promise<void> {
 
     const refreshJoinedMembers = async (): Promise<void> => {
       try {
-        const apiMembers = await loadWorkspaceJoinedMembersFromApi(session.client, workspaceId, workspacePassword);
+        const activeMembers = memberSession ? new Set((await backendClient.listRegisteredMemberIds(workspaceId)).member_ids) : undefined;
+        const apiMembers = (await session.listMembers()).filter((member) => !activeMembers || activeMembers.has(member.user_id)).map((member) => ({
+          displayName: member.display_name, userId: member.user_id,
+          source: "profile" as const, lastSeenAt: member.updated_at,
+        }));
+        if (activeMembers) {
+          joinedMembers = joinedMembers.filter((member) => member.userId && activeMembers.has(member.userId));
+          communityState = {
+            ...communityState, members: communityState.members.filter((member) => member.userId && activeMembers.has(member.userId)),
+          };
+        }
         if (apiMembers && apiMembers.length > 0) {
           joinedMembers = await upsertWorkspaceJoinedMembers(
             localStorageArea,
@@ -2818,12 +3088,13 @@ export async function startBackendWorkbench(): Promise<void> {
       workspaceId,
       baseUrl: JUSTWORK_BACKEND_URL,
       joinRelay: () => session.joinRelay(),
+      encrypted: encryptedSession?.encrypted,
       sessionId,
       displayName: participantNickname,
       userId: identity.userId,
       onAssetChanged: () => {
-        syncEditorWithActive();
-        renderAll();
+        // 仅更新图片节点，补图时保留正在输入的正文和选区。
+        imageSync?.refreshAssetUrls(markdownHost);
       },
       onWorkspaceInvalidated: () => {
         // Workspace metadata, structure, trash, and member changes share this
@@ -4041,7 +4312,7 @@ export async function startBackendWorkbench(): Promise<void> {
                     );
                     participantNickname = revertedProfile.nickname;
                     participantRevision = revertedProfile.revision;
-                    await setWorkspaceNickname(workspaceId, identity.userId, revertedProfile.nickname);
+                    await setWorkspaceNickname(workspaceId, identity.userId, revertedProfile.nickname, localStorageArea);
                     workspaceInfoNicknameInput.value = revertedProfile.nickname;
                     await refreshHistoryPanel?.();
                     saveStatus(saveStatusEl, t("status.reverted"));
@@ -5356,6 +5627,15 @@ export async function startBackendWorkbench(): Promise<void> {
     searchInput.addEventListener("input", () => renderAll());
 
     let workspaceOtherMemberCount = 0;
+    const passwordWarning = workspaceInfoPasswordSection.querySelector<HTMLElement>(".workspace-info-warning");
+    if (memberSession && passwordWarning) {
+      const message = openedRecords ? "member.passwordWarningEncrypted" : "member.passwordWarning";
+      passwordWarning.dataset.i18n = message;
+      passwordWarning.textContent = t(message);
+    }
+    const membersSection = document.getElementById("workspace-info-members-section")!;
+    const membersList = document.getElementById("workspace-info-members-list")!;
+    const membersStatus = document.getElementById("workspace-info-members-status")!;
     const refreshWorkspaceInfoPanel = async (): Promise<void> => {
       workspaceInfoIdEl.textContent = workspaceId;
       workspaceInfoUserIdEl.textContent = identity.userId;
@@ -5367,12 +5647,48 @@ export async function startBackendWorkbench(): Promise<void> {
       workspaceInfoWorkspaceNameInput.value = workspace.workspaceTitle.trim();
       workspaceInfoPasswordSection.hidden = true;
       workspaceInfoPasswordStatus.textContent = "";
+      membersStatus.textContent = "";
       try {
         await refreshJoinedMembers();
         const serverMembers = await session.listMembers().catch(() => []);
         const currentMember = serverMembers.find((member) => member.user_id === identity.userId);
         workspaceOtherMemberCount = Math.max(0, serverMembers.length - 1);
-        workspaceInfoPasswordSection.hidden = currentMember?.is_owner !== true;
+        const owner = openedRecords?.info.owner ?? currentMember?.is_owner;
+        workspaceInfoPasswordSection.hidden = !owner;
+        membersSection.hidden = !(memberSession && owner);
+        if (!membersSection.hidden) {
+          const registered = await backendClient.listRegisteredMemberIds(workspaceId).catch((error: unknown) => {
+            membersStatus.textContent = formatBackendOrUnknownError(error);
+          });
+          // 成员标签与操作分列。长昵称只在显示时截断，删除确认仍使用完整名称。
+          const rows = (registered?.member_ids ?? []).filter((id) => id !== identity.userId).map((id) => {
+            const name = serverMembers.find((member) => member.user_id === id)?.display_name ?? id;
+            const row = document.createElement("li");
+            row.className = "workspace-info-row workspace-member-row";
+            const label = document.createElement("span");
+            label.className = "workspace-member-name";
+            label.textContent = label.title = name;
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "ghost-btn workspace-info-inline-btn";
+            remove.textContent = t("member.remove");
+            remove.addEventListener("click", () => {
+              if (!window.confirm(t("member.removeConfirm", { name }))) return;
+              remove.disabled = true;
+              void backendClient.deleteRegisteredMember(workspaceId, id).then(async () => {
+                await refreshWorkspaceInfoPanel();
+                if (!membersStatus.textContent) membersStatus.textContent = t("member.removed");
+              }).catch((error) => {
+                membersStatus.textContent = formatBackendOrUnknownError(error);
+                remove.disabled = false;
+              });
+            });
+            row.append(label, remove);
+            return row;
+          });
+          membersList.replaceChildren(...rows);
+          if (registered && rows.length === 0) membersStatus.textContent = t("member.empty");
+        }
         participantRevision = currentMember?.revision ?? participantRevision;
         workspaceInfoNicknameInput.value = participantNickname || currentMember?.nickname || "";
         workspaceInfoProfileStatus.textContent = t("drawer.profile.currentNickname", {
@@ -5413,13 +5729,29 @@ export async function startBackendWorkbench(): Promise<void> {
       connectAgentBtn.setAttribute("aria-expanded", "false");
     };
 
-    const openConnectAgentDialog = (): void => {
+    /** 发出接入信息前先提交本设备的编辑；离线草稿不能被误当成 Agent 已能读取的内容。 */
+    const openConnectAgentDialog = async (): Promise<void> => {
+      if (connectAgentBtn.disabled) return;
+      connectAgentBtn.disabled = true;
+      try {
+        editor?.flushPendingInput(true);
+        await Promise.all([...pendingDocSaves.keys()].map((id) => flushPendingDocSave(id)));
+        await waitForAllDocSaveQueuesToSettle();
+        if (dirtyDocIds.size > 0) {
+          showToast({ message: t("sidebar.connectAgentPendingSync"), variant: "warning" });
+          return;
+        }
+      } finally {
+        connectAgentBtn.disabled = false;
+      }
       closeWorkspaceInfoDrawer();
       closeHistoryDrawer();
       closeMessageDrawer();
       const browserSkillUrl = getRuntimeUrl("agent/SKILL.md");
       const backendSkillUrl = new URL("/agent/SKILL.md", JUSTWORK_BACKEND_URL).toString();
-      connectAgentPromptText.value = buildConnectAgentPrompt(workspaceId, workspacePassword, rememberWorkspacePassword);
+      connectAgentPromptText.value = openedRecords
+        ? buildConnectAgentPrompt(workspaceId)
+        : buildLegacyConnectAgentPrompt(workspaceId);
       connectAgentDownloadSkillLink.href = browserSkillUrl;
       connectAgentBackendSkillLink.href = backendSkillUrl;
       connectAgentDialogRoot.classList.add("is-open");
@@ -5451,7 +5783,7 @@ export async function startBackendWorkbench(): Promise<void> {
 
     connectAgentDialogCloseBtn.addEventListener("click", closeConnectAgentDialog);
     connectAgentDialogBackdrop.addEventListener("click", closeConnectAgentDialog);
-    connectAgentBtn.addEventListener("click", openConnectAgentDialog);
+    connectAgentBtn.addEventListener("click", () => void openConnectAgentDialog().catch(notifyError));
     connectAgentCopyBtn.addEventListener("click", () => void copyViaClipboard(connectAgentPromptText.value));
     connectAgentBackendSkillLink.addEventListener("click", (event) => {
       event.preventDefault();
@@ -5465,6 +5797,32 @@ export async function startBackendWorkbench(): Promise<void> {
 
     workspaceInfoCopyIdBtn.addEventListener("click", () => void copyViaClipboard(workspaceId));
     workspaceInfoCopyUserIdBtn.addEventListener("click", () => void copyViaClipboard(identity.userId));
+
+    const accessSection = document.getElementById("workspace-info-access-section");
+    // 旧协议仍会向服务器提交解锁口令，工作区信息中标明这一差异。
+    const legacyEncryptionNotice = document.getElementById("workspace-info-legacy-encryption");
+    if (legacyEncryptionNotice) legacyEncryptionNotice.hidden = Boolean(openedRecords);
+    const accessDevice = document.getElementById("workspace-info-access-device-id") as HTMLInputElement | null;
+    const accessStatus = document.getElementById("workspace-info-access-status");
+    if (accessSection && accessDevice && accessStatus && encryptedSession && openedRecords?.info.owner && !memberSession) {
+      accessSection.hidden = false;
+      const updateDeviceAccess = async (allow: boolean): Promise<void> => {
+        const deviceId = accessDevice.value.trim();
+        if (!/^user_[A-Za-z0-9_-]{43}$/.test(deviceId)) {
+          accessStatus.textContent = t("encryption.invalidDevice");
+          return;
+        }
+        try {
+          await encryptedSession.setAccess(deviceId, allow);
+          accessStatus.textContent = t("encryption.accessChanged");
+          void refreshWorkspaceInfoPanel();
+        } catch (error) {
+          accessStatus.textContent = formatBackendOrUnknownError(error);
+        }
+      };
+      document.getElementById("workspace-info-grant-device")?.addEventListener("click", () => void updateDeviceAccess(true));
+      document.getElementById("workspace-info-revoke-device")?.addEventListener("click", () => void updateDeviceAccess(false));
+    }
 
     workspaceInfoChangePasswordBtn.addEventListener("click", () => {
       void (async () => {
@@ -5481,13 +5839,16 @@ export async function startBackendWorkbench(): Promise<void> {
           workspaceInfoConfirmPasswordInput.select();
           return;
         }
-        if (nextPassword === workspacePassword) {
+        const unchanged = "legacyPassword" in opened ? opened.legacyPassword === nextPassword
+          : await unlockWorkspaceCipher(workspaceId, nextPassword, opened.records.info.envelope)
+            .then(() => true, () => false);
+        if (unchanged) {
           workspaceInfoPasswordStatus.textContent = t("drawer.profile.passwordUnchanged");
           workspaceInfoNewPasswordInput.focus();
           workspaceInfoNewPasswordInput.select();
           return;
         }
-        const confirmed = window.confirm(t("drawer.profile.passwordConfirm", {
+        const confirmed = window.confirm(t(memberSession ? "member.passwordConfirm" : "drawer.profile.passwordConfirm", {
           count: workspaceOtherMemberCount,
         }));
         if (!confirmed) return;
@@ -5501,30 +5862,35 @@ export async function startBackendWorkbench(): Promise<void> {
           const pendingIds = [...pendingDocSaves.keys()];
           await Promise.all(pendingIds.map((itemId) => flushPendingDocSave(itemId)));
           await waitForAllDocSaveQueuesToSettle();
+          if (dirtyDocIds.size > 0) throw new Error(t("member.passwordPendingEdits"));
+          if (openedRecords && !(await imageSync?.flushUploads())) throw new Error(t("member.passwordPendingImages"));
           stopActiveCollaborativeTransport();
           imageSync?.disconnect();
 
-          const changed = await session.changePassword(nextPassword, workspaceRevision);
-          workspaceRevision = changed.revision;
-          workspacePassword = nextPassword;
-          const now = new Date().toISOString();
-          await Promise.all([
-            rememberWorkspacePassword
-              ? setRememberedWorkspacePassword(workspaceId, workspacePassword)
-              : removeRememberedWorkspacePassword(workspaceId),
-            replaceWorkspaceJoinedMembers(localStorageArea, workspaceId, [{
-              memberKey: `user:${identity.userId}`,
-              displayName: participantNickname || identity.userId,
-              userId: identity.userId,
-              firstSeenAt: now,
-              lastSeenAt: now,
-              source: "profile",
-            }]),
-          ]).catch(() => undefined);
+          let removedMemberCount: number;
+          if (encryptedSession && encryptedStorage && openedRecords) {
+            // 换密钥后保留本设备的离线草稿，并在新的加密数据库中重新封装。
+            const cached = await encryptedStorage.get(null);
+            const info = await encryptedSession.readInfo();
+            const rotated = await rotateEncryptedWorkspace(
+              backendClient.encrypted, openedRecords, nextPassword,
+              memberSession ? (cipher) => renewMemberAfterRotation(workspaceId, cipher) : undefined,
+            );
+            const freshStorage = await createEncryptedWorkspaceStorage(
+              `${workspaceId}:${rotated.info.key_generation}`, rotated.cipher,
+            );
+            await freshStorage.set(cached);
+            await rotated.enableOfflineCache(identity.userId);
+            removedMemberCount = memberSession ? 0 : Math.max(0, info.member_ids.length - 1);
+          } else {
+            const changed = await legacySession!.changePassword(nextPassword, workspaceRevision);
+            await removeRememberedWorkspacePassword(workspaceId).catch(() => undefined);
+            removedMemberCount = changed.removedMemberCount;
+          }
           workspaceInfoNewPasswordInput.value = "";
           workspaceInfoConfirmPasswordInput.value = "";
-          const successMessage = t("drawer.profile.passwordChanged", {
-            count: changed.removedMemberCount,
+          const successMessage = t(memberSession ? "member.passwordChanged" : "drawer.profile.passwordChanged", {
+            count: removedMemberCount,
           });
           workspaceInfoPasswordStatus.textContent = successMessage;
           window.alert(successMessage);
@@ -5915,8 +6281,16 @@ export async function startBackendWorkbench(): Promise<void> {
         shareBtn.setAttribute("aria-busy", "true");
         saveStatus(saveStatusEl, t("status.creatingShare"));
         try {
-          const r = await backendClient.createShareLink(workspaceId, active.id);
-          await navigator.clipboard.writeText(r.share_url);
+          await flushPendingDocSave(active.id);
+          await waitForDocSaveQueueToSettle(active.id);
+          if (openedRecords) {
+            const doc = await session.loadItem(active.id);
+            const share = await createEncryptedDocumentShare(backendClient, openedRecords, doc);
+            await navigator.clipboard.writeText(`${share.url}\n${t("encryption.sharePassword")} ${share.password}`);
+          } else {
+            const share = await backendClient.createShareLink(workspaceId, active.id);
+            await navigator.clipboard.writeText(share.share_url);
+          }
           saveStatus(saveStatusEl, t("toast.copied"));
           showToast({ message: t("toast.shareCreated"), variant: "success", durationMs: 4200 });
         } catch (e) {
@@ -6023,9 +6397,7 @@ export async function startBackendWorkbench(): Promise<void> {
       }
     });
 
-    void (async () => {
-      await touchRecentWorkspaceEntry(workspaceId, recentListLabel);
-    })();
+    void touchRecentWorkspaceEntry(workspaceId, treeData.workspace_title || recentLabelHint).catch(() => undefined);
   };
 
   setupWorkspaceBtn.addEventListener("click", () => {
@@ -6036,12 +6408,14 @@ export async function startBackendWorkbench(): Promise<void> {
         showGate("setup", t("toast.invalidPassword"), "warning");
         return;
       }
-      if (selectedWorkspacePlan === "paid" && !paidWorkspaceConfig?.enabled) {
+      const paidPlan = selectedWorkspacePlan === "paid";
+      if (paidPlan && !pendingCheckout && !paidWorkspaceConfig?.enabled) {
         showGate("setup", t("gate.plan.unavailable"), "warning");
         return;
       }
-      const checkoutWindow = selectedWorkspacePlan === "paid" ? window.open("about:blank", "_blank") : null;
-      if (selectedWorkspacePlan === "paid" && !checkoutWindow) {
+      const opensNewCheckout = paidPlan && !pendingCheckout;
+      const checkoutWindow = opensNewCheckout ? window.open("about:blank", "_blank") : null;
+      if (opensNewCheckout && !checkoutWindow) {
         showGate("setup", t("gate.plan.popupBlocked"), "warning");
         return;
       }
@@ -6049,65 +6423,128 @@ export async function startBackendWorkbench(): Promise<void> {
       setGateBusy(true, "setup");
       try {
         await refreshHealth();
-        let created: Awaited<ReturnType<typeof backendClient.createWorkspace>>;
-        if (selectedWorkspacePlan === "paid") {
-          const checkout = await backendClient.createPaidWorkspaceCheckout(identity.userId);
-          if (!checkoutWindow || checkoutWindow.closed) throw new Error(t("gate.plan.popupBlocked"));
-          checkoutWindow.opener = null;
-          checkoutWindow.location.href = checkout.checkout_url;
-          checkoutNavigated = true;
+        let purchase: { checkoutSessionId: string; customDatabaseUrl?: string } | undefined;
+        let workspaceId = `workspace_${crypto.randomUUID().replaceAll("-", "")}`;
+        let records: EncryptedRecordSession | undefined;
+        if (paidPlan) {
+          const databaseUrl = paidWorkspaceConfig?.custom_database_enabled ? paidWorkspaceDatabaseUrl.value.trim() : "";
+          // 同一个浏览器的标签页共用收据，创建订单前在锁内重新读取。
+          const { receipt, created } = await navigator.locks.request(pendingCheckoutKey, async () => {
+            const current = await readPendingCheckout();
+            if (current) return { receipt: current, created: false };
+            if (!checkoutWindow || checkoutWindow.closed) throw new Error(t("gate.plan.popupBlocked"));
+            const checkout = await backendClient.createPaidWorkspaceCheckout(identity.userId);
+            if (!checkout.checkout_url.startsWith("https://checkout.stripe.com/")) throw new Error(t("status.backendError"));
+            const receipt: PendingWorkspaceCheckout = {
+              sessionId: checkout.checkout_session_id,
+              checkoutUrl: checkout.checkout_url,
+              workspaceId,
+              requiresDatabaseUrl: Boolean(databaseUrl),
+            };
+            await localStorageArea.set({ [pendingCheckoutKey]: receipt });
+            return { receipt, created: true };
+          });
+          pendingCheckout = receipt;
+          if (receipt.requiresDatabaseUrl && !databaseUrl) {
+            showGate("setup", t("gate.plan.reenterDatabase"), "warning");
+            return;
+          }
+          if (created && checkoutWindow && !checkoutWindow.closed) {
+            checkoutWindow.opener = null;
+            checkoutWindow.location.href = receipt.checkoutUrl;
+            checkoutNavigated = true;
+          }
           let paid = false;
-          for (let attempt = 0; attempt < 150; attempt += 1) {
-            await new Promise<void>((resolve) => window.setTimeout(resolve, 2_000));
-            const checkoutStatus = await backendClient.getPaidWorkspaceCheckoutStatus(checkout.checkout_session_id);
+          // 恢复只查询一次。支付页面关闭或断开 opener 时仍保留原订单。
+          for (let attempt = 0; attempt < (checkoutNavigated ? 150 : 1); attempt += 1) {
+            if (checkoutNavigated) await new Promise<void>((resolve) => window.setTimeout(resolve, 2_000));
+            const checkoutStatus = await backendClient.getPaidWorkspaceCheckoutStatus(receipt.sessionId);
             if (checkoutStatus.paid) {
               paid = true;
               break;
             }
             if (checkoutStatus.status === "expired" || checkoutStatus.status === "failed") {
+              await forgetPendingCheckout(receipt.sessionId);
               throw new Error(t("gate.plan.checkoutStatusError", { status: checkoutStatus.status }));
             }
-            if (checkoutWindow.closed && attempt > 1) {
-              throw new Error(t("gate.plan.checkoutClosed"));
+          }
+          if (!paid) {
+            showGate("setup", t(checkoutNavigated ? "gate.plan.checkoutTimeout" : "gate.plan.waitingForPayment"), "warning");
+            return;
+          }
+          if (checkoutWindow && !checkoutWindow.closed) checkoutWindow.close();
+          workspaceId = receipt.workspaceId;
+          purchase = {
+            checkoutSessionId: receipt.sessionId,
+            customDatabaseUrl: databaseUrl || undefined,
+          };
+          if (!created) {
+            // 上一轮可能已创建成功、只丢失了响应。先解锁原工作区，再决定是否重试提交。
+            try {
+              records = await openEncryptedRecordSession(backendClient.encrypted, workspaceId, password, identity.userId);
+            } catch (error) {
+              if (!(error instanceof BackendApiError) || error.status !== 404) throw error;
             }
           }
-          if (!paid) throw new Error(t("gate.plan.checkoutTimeout"));
-          if (!checkoutWindow.closed) checkoutWindow.close();
-          created = await backendClient.completePaidWorkspace({
-            checkout_session_id: checkout.checkout_session_id,
-            owner_user_id: identity.userId,
-            nickname: "",
-            password,
-            title,
-            custom_database_url: paidWorkspaceConfig?.custom_database_enabled
-              ? paidWorkspaceDatabaseUrl.value.trim() || null
-              : null,
-          });
-        } else {
-          created = await backendClient.createWorkspace({
-            owner_user_id: identity.userId,
-            nickname: "",
-            password,
-            title,
-          });
         }
-        await mountWithPassword(created.workspace.workspace_id, password, title, {
-          active_item_id: created.active_item_id,
-          workspace_title: created.workspace_title,
-          workspace_revision: created.workspace_revision,
-          items: created.items,
-        }, setupRememberPasswordInput.checked);
+        records ??= await createEncryptedRecordSession(
+          backendClient.encrypted, workspaceId, password, initialEncryptedDocumentRecords(title), purchase, identity.userId,
+        );
+        setupPasswordInput.value = "";
+        // 关闭成员登记后，用当前 ID 即可继续登录刚创建的工作区。
+        await localStorageArea.set({ [STORAGE_KEYS.LAST_BACKEND_WORKSPACE_ID]: workspaceId });
+        if (purchase) {
+          await forgetPendingCheckout(purchase.checkoutSessionId);
+        }
+        if (await enterWorkspaceMember(workspaceId, password, records) === "cancelled") {
+          await touchRecentWorkspaceEntry(workspaceId, title).catch(() => undefined);
+          if (backendWorkspaceIdInput) backendWorkspaceIdInput.value = workspaceId;
+          showGate("unlock");
+          return;
+        }
+        await mountUnlockedWorkspace({ records }, title);
       } catch (e) {
-        if (checkoutWindow && !checkoutWindow.closed && !checkoutNavigated) {
-          checkoutWindow.close();
-        }
         setHealthStatus(backendHealthStatus, "error", t("status.backendError"));
         showGate("setup", formatBackendOrUnknownError(e));
       } finally {
+        if (checkoutWindow && !checkoutWindow.closed && !checkoutNavigated) checkoutWindow.close();
         setGateBusy(false, "setup");
       }
     })();
   });
+
+  /** 迁移为所有者可跳过的操作。升级使用新口令，关闭对话框直接按原协议打开。 */
+  const confirmLegacyMigration = (oldPassword: string): Promise<string | undefined> => {
+    const dialog = document.getElementById("legacy-encryption-dialog") as HTMLDialogElement;
+    const passwordInput = document.getElementById("legacy-encryption-password") as HTMLInputElement;
+    const confirmInput = document.getElementById("legacy-encryption-confirm") as HTMLInputElement;
+    const error = document.getElementById("legacy-encryption-error")!;
+    const cancel = document.getElementById("legacy-encryption-cancel")!;
+    const form = dialog.querySelector("form")!;
+    passwordInput.value = "";
+    confirmInput.value = "";
+    error.textContent = "";
+    dialog.returnValue = "";
+    return new Promise((resolve) => {
+      const cancelMigration = () => dialog.close();
+      const validate = (event: SubmitEvent) => {
+        if (passwordInput.value !== oldPassword && passwordInput.value === confirmInput.value) return;
+        event.preventDefault();
+        error.textContent = t(passwordInput.value === oldPassword ? "drawer.profile.passwordUnchanged" : "drawer.profile.passwordMismatch");
+      };
+      cancel.addEventListener("click", cancelMigration);
+      form.addEventListener("submit", validate);
+      dialog.addEventListener("close", () => {
+        cancel.removeEventListener("click", cancelMigration);
+        form.removeEventListener("submit", validate);
+        const selected = dialog.returnValue === "migrate" ? passwordInput.value : undefined;
+        passwordInput.value = "";
+        confirmInput.value = "";
+        resolve(selected);
+      }, { once: true });
+      dialog.showModal();
+    });
+  };
 
   unlockWorkspaceBtn.addEventListener("click", () => {
     void (async () => {
@@ -6124,7 +6561,41 @@ export async function startBackendWorkbench(): Promise<void> {
       setGateBusy(true, "unlock");
       try {
         void refreshHealth();
-        await mountWithPassword(wsId, password, undefined, undefined, unlockRememberPasswordInput.checked);
+        identity = deviceIdentity;
+        memberSession = undefined;
+        backendClient = clientFor(identity);
+        if (await enterWorkspaceMember(wsId, password, undefined, useOtherMember.checked) === "cancelled") return;
+        let records: EncryptedRecordSession | undefined;
+        try {
+          records = await openEncryptedRecordSession(backendClient.encrypted, wsId, password, identity.userId);
+        } catch (error) {
+          if (!(error instanceof BackendApiError)) throw error;
+          if (error.status === 426 && error.message === "legacy workspace migration available") {
+            const nextPassword = await confirmLegacyMigration(password);
+            if (nextPassword) {
+              const source = await readLegacyMigrationSource(backendClient.encrypted, wsId, password);
+              records = await migrateLegacyWorkspace(
+                backendClient.encrypted, wsId, identity.userId, password, nextPassword, source,
+                memberSession ? (cipher) => renewMemberAfterRotation(wsId, cipher) : undefined,
+              );
+              // 迁移后的首个会话同样建立离线密文缓存。
+              await records.enableOfflineCache(identity.userId);
+            }
+          } else if (error.status === 404 || (error.status === 422 && !/^workspace_[A-Za-z0-9_-]{8,80}$/.test(wsId))) {
+            // 回滚后的旧服务可能也能读出 V2 的元数据。先确认真正的 V1 密文格式，再发送旧口令。
+            const legacy = await backendClient.getWorkspace(wsId).then(({ workspace }) => {
+              if (workspace?.workspace_id !== wsId) return false;
+              const payload = JSON.parse(workspace.encrypted_payload) as { version?: number; workspaceId?: string };
+              return payload.version === 1 && payload.workspaceId === wsId;
+            }).catch(() => false);
+            if (!legacy) throw error;
+          } else if (error.status !== 426 || error.message !== "legacy workspace migration required") {
+            throw error;
+          }
+        }
+        await mountUnlockedWorkspace(records ? { records } : { workspaceId: wsId, legacyPassword: password });
+        useOtherMember.checked = false;
+        unlockPasswordInput.value = "";
       } catch (e) {
         setHealthStatus(backendHealthStatus, "error", t("status.backendError"));
         showGate("unlock", formatBackendOrUnknownError(e));
@@ -6135,6 +6606,20 @@ export async function startBackendWorkbench(): Promise<void> {
   });
 
   createWorkspaceBtn.addEventListener("click", () => {
+    selectedWorkspacePlan = "free";
+    renderWorkspacePlan();
+    showGate("setup");
+  });
+
+  createPaidWorkspaceBtn?.addEventListener("click", () => {
+    selectedWorkspacePlan = "paid";
+    renderWorkspacePlan();
+    showGate("setup");
+  });
+
+  resumePaidWorkspaceBtn?.addEventListener("click", () => {
+    selectedWorkspacePlan = "paid";
+    renderWorkspacePlan();
     showGate("setup");
   });
 
@@ -6162,5 +6647,6 @@ export async function startBackendWorkbench(): Promise<void> {
     imageSync?.disconnect();
   });
 
-  showGate(savedWsId || __JUSTWORK_WEB_APP__ ? "unlock" : "setup");
+  // 首次打开插件也先显示入口，只有打开创建表单后才展示付费方案。
+  showGate(openPaidSetup ? "setup" : "unlock");
 }

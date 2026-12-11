@@ -51,13 +51,15 @@ export type WorkspaceImageAssetStore = {
     filename?: string;
     width?: number;
     height?: number;
+    /** 接收远端附件时的预期 SHA-256，校验失败不写入本地缓存。 */
+    expectedAssetId?: string;
   }): Promise<WorkspaceImageAssetMeta>;
   get(assetId: string): Promise<WorkspaceImageAssetRecord | null>;
   has(assetId: string): Promise<boolean>;
   listAssetIds(): Promise<string[]>;
   delete(assetId: string): Promise<void>;
   updateReferenceCounts(previousAssetIds: string[], nextAssetIds: string[]): Promise<void>;
-  sweepUnreferenced(gracePeriodMs?: number): Promise<string[]>;
+  sweepUnreferenced(gracePeriodMs?: number, canSweep?: (assetId: string) => boolean): Promise<string[]>;
   loadBlobUrl(assetId: string): Promise<string | null>;
   resolveAssetUrlSync(assetId: string): string;
   resolveAssetIdFromUrl(url: string): string | null;
@@ -86,7 +88,7 @@ export function createWorkspaceImageAssetStore(opts: WorkspaceImageAssetStoreOpt
     if (cached && kind === "real") return cached;
     if (cached && kind === "placeholder") {
       URL.revokeObjectURL(cached);
-      assetIdByUrl.delete(cached);
+      // 已渲染的图片仍可能引用旧占位 URL。保留映射让编辑器能替换对应元素。
       transientUrls.delete(cached);
       urlByAssetId.delete(record.meta.assetId);
       urlKindByAssetId.delete(record.meta.assetId);
@@ -129,6 +131,7 @@ export function createWorkspaceImageAssetStore(opts: WorkspaceImageAssetStoreOpt
     async put(input) {
       const bytes = await toArrayBuffer(input.bytes);
       const sha256 = await sha256Hex(bytes);
+      if (input.expectedAssetId && sha256 !== input.expectedAssetId) throw new Error("workspace image checksum mismatch");
       const meta: WorkspaceImageAssetMeta = {
         workspaceId,
         assetId: sha256,
@@ -198,10 +201,11 @@ export function createWorkspaceImageAssetStore(opts: WorkspaceImageAssetStoreOpt
         });
       }
     },
-    async sweepUnreferenced(gracePeriodMs = DEFAULT_GRACE_PERIOD_MS) {
+    async sweepUnreferenced(gracePeriodMs = DEFAULT_GRACE_PERIOD_MS, canSweep = () => true) {
       const now = Date.now();
       const removed: string[] = [];
       for (const assetId of await this.listAssetIds()) {
+        if (!canSweep(assetId)) continue;
         const record = await backend.get(backendKey(workspaceId, assetId));
         if (!record) continue;
         const age = now - new Date(record.updatedAt).getTime();

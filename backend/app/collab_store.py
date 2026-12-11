@@ -189,6 +189,20 @@ class CollaborativeUpdateStore:
     def _aad(workspace_id: str, item_id: str, epoch: str, kind: str, version: int) -> str:
         return f"{workspace_id}\n{item_id}\n{epoch}\n{kind}\n{version}"
 
+    def export_legacy_room_ciphertext(self, workspace_id: str, item_id: str) -> tuple[str, bytes | None]:
+        """迁移客户端需要原始房间快照及旧 AAD 元数据，后端无需密码或密钥。"""
+        path = self._file_path(workspace_id, item_id)
+        with self._lock:
+            return self._read_epoch_locked(path) or "legacy", self._read_snapshot_locked(path)
+
+    def remove_migrated_file_rooms(self, workspace_id: str) -> None:
+        """清理已发布 V2 的旧文件模式协作快照和回执。"""
+        directory = self._file_path(workspace_id, "unused").parent
+        with self._lock:
+            for path in directory.iterdir() if directory.is_dir() else ():
+                if path.is_file() and any(path.name.endswith(suffix) for suffix in (".log", ".log.epoch", ".log.receipts")):
+                    path.unlink(missing_ok=True)
+
     def _decrypt_room_document(
         self,
         workspace_id: str,
@@ -514,6 +528,19 @@ class CollaborativeUpdateStore:
         # Clients publish a full Yjs state update, so the latest entry is a complete
         # bootstrap snapshot. Raw Yjs updates must not be concatenated as bytes.
         return updates[-1]
+
+    def read_document_content(
+        self, workspace_id: str, item_id: str, encryption_key: bytes,
+    ) -> tuple[str, dict] | None:
+        """读取房间已确认的正文，尚未创建快照时交由调用方使用 REST 存档。"""
+        _, snapshot = self.get_state(workspace_id, item_id, encryption_key)
+        if snapshot is None:
+            return None
+        document = YDoc()
+        apply_update(document, snapshot)
+        markdown = str(document.get_text("markdown"))
+        content = self._decode_structured_value(json.loads(document.get_map("content").to_json()))
+        return markdown, content if isinstance(content, dict) else {}
 
     def get_state(
         self, workspace_id: str, item_id: str, encryption_key: bytes | None = None

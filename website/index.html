@@ -26,7 +26,7 @@
       <div class="shell nav-row">
         <a class="brand" href="/" aria-label="JustWork 首页"><img class="brand-mark" src="/justwork-brand-v008.png" alt="" /><span>JustWork</span></a>
         <nav class="site-nav" data-site-nav aria-label="主导航">
-          <a href="#features">功能</a><a href="/docs/">使用文档</a><a href="/changelog/">更新日志</a><a href="#download">下载</a><a href="/privacy/">隐私</a><a class="mobile-nav-only" href="/app/">在线使用</a>
+          <a href="#features">功能</a><a href="#pricing">自有数据库</a><a href="/docs/">使用文档</a><a href="/changelog/">更新日志</a><a href="#download">下载</a><a href="/privacy/">隐私</a><a class="mobile-nav-only" href="/app/">在线使用</a>
         </nav>
         <div class="nav-actions">
           <label class="language-picker"><span class="sr-only">选择语言</span><select data-language-switcher aria-label="选择语言"><option value="zh-CN" selected>中文</option><option value="en">EN</option></select></label>
@@ -45,16 +45,23 @@
           <p class="hero-lede">文档、数据、任务与上下文都在一个工作区。浏览器里完成日常协作，Agent 通过开放接口参与同一份工作。</p>
           <div class="hero-actions">
             <a class="button" href="/app/">立即在线使用 <span aria-hidden="true">→</span></a>
-            <a class="button secondary" href="#download">下载 Chrome 扩展</a>
+            <a class="button secondary hero-paid-mobile" href="/app/?plan=paid">使用自己的数据库新建工作区</a>
+            <a class="button secondary hero-download" href="#download">下载 Chrome 扩展</a>
           </div>
           <p class="hero-note">无需注册 · 工作区密码不会写入后端数据库 · 可随时导出或离开</p>
         </div>
+        <!-- 官网页面介绍自有数据库，实际价格由创建页在用户进入后显示。 -->
+        <aside class="hero-paid" id="pricing" aria-labelledby="paid-offer-title">
+          <h2 id="paid-offer-title">自有数据库</h2>
+          <p class="hero-paid-description">将项目连接到你管理的 PostgreSQL。</p>
+          <a class="button" href="/app/?plan=paid">使用自己的数据库新建工作区 <span aria-hidden="true">→</span></a>
+        </aside>
       </section>
 
       <section class="shell proof-strip" aria-label="产品能力概览">
         <div class="proof"><strong>E2EE</strong><span>内容在客户端加密后同步</span></div>
         <div class="proof"><strong>4 formats</strong><span>Markdown、Table、Sheet、Board</span></div>
-        <div class="proof"><strong>1,000</strong><span>付费工作区历史记录上限</span></div>
+        <div class="proof"><strong>History</strong><span>工作区历史与恢复</span></div>
         <div class="proof"><strong>Open</strong><span>人类界面与 Agent API 同源</span></div>
       </section>
 
@@ -67,7 +74,7 @@
             <article class="feature-card"><span class="feature-index">03 / AGENT-NATIVE</span><h3>Agent 是参与者，不是外挂</h3><p>从侧栏复制连接说明给 Agent。它通过同一后端 API 读写工作区，并在历史里留下可识别的操作归因。</p></article>
             <article class="feature-card"><span class="feature-index">04 / STRUCTURE</span><h3>一种空间，四种表达</h3><p>长文写 Markdown，数据放 Table 或 Sheet，流程与项目进入 Board。文件夹、置顶和垃圾箱构成统一的信息结构。</p></article>
             <article class="feature-card"><span class="feature-index">05 / RECOVERY</span><h3>撤销、恢复、找得回来</h3><p>从操作历史回滚内容，从垃圾箱恢复误删项目。重要更改不需要靠记忆和运气。</p></article>
-            <article class="feature-card"><span class="feature-index">06 / OWNERSHIP</span><h3>数据库也可以是你的</h3><p>付费工作区可选连接你自己的 PostgreSQL。它不是必填项；留空即可使用 JustWork 托管存储。</p></article>
+            <article class="feature-card"><span class="feature-index">06 / OWNERSHIP</span><h3>数据库也可以是你的</h3><p>创建工作区时可以连接自有 PostgreSQL，由你管理项目数据库。</p></article>
           </div>
         </div>
       </section>
